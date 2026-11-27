@@ -47,6 +47,10 @@ Résultat principal: l'interaction contenu × condition, ou
 contenu × site × condition. Une absence d'effet dans une condition
 contrôle n'est pas considérée comme une preuve de spécificité.
 
+Le contraste TMS active − sham multisensoriel révèle une composante
+compatible avec une activation corticale transcrânienne. Il ne prouve pas
+à lui seul une spécificité de réseau ou de synapse.
+
 ## Accessibilité: trois mesures séparées
 
 1. Décodage pré-ping de A versus B pendant le délai, attendu proche du hasard.
@@ -99,6 +103,23 @@ ne permettent pas de reconstruire le sham par simple addition.
 - critères de rejet
 - analyse de sensibilité avec et sans ICA
 
+## Limites connues du code actuel
+
+- Le décodage pré-ping « proche du hasard » ne se démontre pas par une
+  p-valeur non significative. Il faudra un test d'équivalence ou un
+  facteur de Bayes (non implémenté).
+- Les permutations mélangent les étiquettes globalement. Avec plusieurs
+  essais par participant, il faudra permuter à l'intérieur de chaque
+  participant.
+- La validation croisée n'est pas groupée par participant, ce qui peut
+  gonfler la précision de décodage.
+- `validate_manipulation` utilise un test indépendant (Welch). Si les
+  mêmes participants passent les deux conditions de plasticité, un test
+  apparié est plus cohérent.
+- Le modèle primaire attend les colonnes `contenu`, `condition`, `site`,
+  `delai`. Les données de démonstration utilisent encore `history`,
+  `support`, `access`, `delay`.
+
 ## Installation
 
     git clone <repository-url>
@@ -108,12 +129,13 @@ ne permettent pas de reconstruire le sham par simple addition.
 ## Structure
 
     config/conditions.yaml        conditions, timings, paramètres
+    docs/                         documentation du protocole
+    scripts/run_analysis.py       exécution de l'analyse
     src/conditions.py             lecture de la configuration
-    src/analysis.py               modèle mixte primaire
+    src/analysis.py               modèles mixtes (démo et primaire)
     src/accessibility.py          décodage pré/post-ping et comportement
-    src/plasticity_test.py        test complémentaire du support candidat
+    src/plasticity.py             test complémentaire du support candidat
     src/make_demo_data.py         données synthétiques
-    scripts/run_analysis.py       exécution
     tests/test_analysis.py        tests
 
 ## Références
