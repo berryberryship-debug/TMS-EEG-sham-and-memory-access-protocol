@@ -11,9 +11,22 @@ def decode_content(
     n_splits: int = 5,
     seed: int = 42,
 ) -> float:
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    clf = LogisticRegression(max_iter=1000)
-    scores = cross_val_score(clf, features, labels, cv=cv, scoring="accuracy")
+    cv = StratifiedKFold(
+        n_splits=n_splits,
+        shuffle=True,
+        random_state=seed,
+    )
+
+    classifier = LogisticRegression(max_iter=1000)
+
+    scores = cross_val_score(
+        classifier,
+        features,
+        labels,
+        cv=cv,
+        scoring="accuracy",
+    )
+
     return float(scores.mean())
 
 
@@ -28,10 +41,18 @@ def permutation_pvalue(
     null = np.empty(n_permutations)
 
     for i in range(n_permutations):
-        shuffled = rng.permutation(labels)
-        null[i] = decode_content(features, shuffled, seed=seed)
+        shuffled_labels = rng.permutation(labels)
 
-    return float((np.sum(null >= observed) + 1) / (n_permutations + 1))
+        null[i] = decode_content(
+            features,
+            shuffled_labels,
+            seed=seed,
+        )
+
+    return float(
+        (np.sum(null >= observed) + 1)
+        / (n_permutations + 1)
+    )
 
 
 def accessibility_report(
@@ -40,17 +61,23 @@ def accessibility_report(
     labels: np.ndarray,
     n_permutations: int = 500,
 ) -> dict:
-    d_pre = decode_content(pre_ping, labels)
-    d_post = decode_content(post_ping, labels)
+    pre_score = decode_content(pre_ping, labels)
+    post_score = decode_content(post_ping, labels)
 
     return {
-        "decodage_pre_ping": d_pre,
+        "decodage_pre_ping": pre_score,
         "p_pre_ping": permutation_pvalue(
-            pre_ping, labels, d_pre, n_permutations
+            pre_ping,
+            labels,
+            pre_score,
+            n_permutations,
         ),
-        "decodage_post_ping": d_post,
+        "decodage_post_ping": post_score,
         "p_post_ping": permutation_pvalue(
-            post_ping, labels, d_post, n_permutations
+            post_ping,
+            labels,
+            post_score,
+            n_permutations,
         ),
         "chance": 1.0 / len(np.unique(labels)),
     }
@@ -60,8 +87,15 @@ def behavior_link(
     post_ping_strength: np.ndarray,
     behavior: np.ndarray,
 ) -> dict:
-    r, p = stats.spearmanr(post_ping_strength, behavior)
-    return {"spearman_r": float(r), "p": float(p)}
+    spearman_r, p_value = stats.spearmanr(
+        post_ping_strength,
+        behavior,
+    )
+
+    return {
+        "spearman_r": float(spearman_r),
+        "p": float(p_value),
+    }
 
 
 def discordant_ping_contrast(
@@ -72,6 +106,11 @@ def discordant_ping_contrast(
     missing = required - set(df.columns)
 
     if missing:
-        raise ValueError(f"Colonnes manquantes : {sorted(missing)}")
+        raise ValueError(
+            f"Colonnes manquantes : {sorted(missing)}"
+        )
 
-    return df.groupby("ping")[value_col].agg(["mean", "std", "count"])
+    return (
+        df.groupby("ping")[value_col]
+        .agg(["mean", "std", "count"])
+    )
