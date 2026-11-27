@@ -1,0 +1,43 @@
+conditions:
+  tms_target:
+    cortical_stimulation: true
+    auditory_click: true
+    scalp_stimulation: true
+    site: target
+
+  sham_multisensory:
+    cortical_stimulation: false
+    auditory_click: true
+    scalp_stimulation: true
+    site: target_cutaneous
+
+  auditory_only:
+    cortical_stimulation: false
+    auditory_click: true
+    scalp_stimulation: false
+
+  somatosensory_only:
+    cortical_stimulation: false
+    auditory_click: false
+    scalp_stimulation: true
+
+  tms_control_site:
+    cortical_stimulation: true
+    auditory_click: true
+    scalp_stimulation: true
+    site: control
+
+  no_stimulation:
+    cortical_stimulation: false
+    auditory_click: false
+    scalp_stimulation: false
+
+memory_conditions:
+  - A
+  - B
+  - forgotten
+
+delay:
+  early: 0.5
+  middle: 1.5
+  late: 3.0
