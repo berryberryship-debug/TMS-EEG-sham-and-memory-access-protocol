@@ -113,9 +113,8 @@ ne permettent pas de reconstruire le sham par simple addition.
   participant.
 - La validation croisée n'est pas groupée par participant, ce qui peut
   gonfler la précision de décodage.
-- `validate_manipulation` utilise un test indépendant (Welch). Si les
-  mêmes participants passent les deux conditions de plasticité, un test
-  apparié est plus cohérent.
+- `validate_manipulation` utilise un test apparié (`ttest_rel`). Les
+  participants doivent avoir une mesure dans chaque condition.
 - Le modèle primaire attend les colonnes `contenu`, `condition`, `site`,
   `delai`. Les données de démonstration utilisent encore `history`,
   `support`, `access`, `delay`.
@@ -136,7 +135,8 @@ ne permettent pas de reconstruire le sham par simple addition.
     src/accessibility.py          décodage pré/post-ping et comportement
     src/plasticity.py             test complémentaire du support candidat
     src/make_demo_data.py         données synthétiques
-    tests/test_analysis.py        tests
+    tests/test_analysis.py        tests d'analyse et d'accessibilité
+    tests/test_plasticity.py      tests de plasticité
 
 ## Références
 
