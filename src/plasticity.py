@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -26,6 +26,170 @@ def _is_missing_label(series: pd.Series) -> pd.Series:
     )
 
 
+def delta_post(
+    df: pd.DataFrame,
+    value_col: str = "outcome",
+) -> pd.DataFrame:
+    """
+    Calcule la différence moyenne entre les contenus A et B.
+
+    Retourne une ligne par participant et par condition.
+    """
+
+    required = {
+        "participant",
+        "plasticity",
+        "contenu",
+        value_col,
+    }
+
+    missing = required - set(df.columns)
+
+    if missing:
+        raise ValueError(
+            f"Colonnes manquantes : {sorted(missing)}"
+        )
+
+    data = df.loc[
+        ~_is_missing_label(df["participant"])
+        & ~_is_missing_label(df["plasticity"])
+        & ~df["contenu"].isna()
+        & ~df[value_col].isna()
+    ].copy()
+
+    means = (
+        data.groupby(
+            [
+                "participant",
+                "plasticity",
+                "contenu",
+            ],
+            observed=True,
+        )[value_col]
+        .mean()
+        .unstack("contenu")
+    )
+
+    for content in ("A", "B"):
+        if content not in means.columns:
+            raise ValueError(
+                f"Contenu manquant : {content}"
+            )
+
+    output = pd.DataFrame(
+        {
+            "delta": means["A"] - means["B"],
+        }
+    )
+
+    return output.reset_index()
+
+
+def compare_plasticity(
+    delta: pd.DataFrame,
+) -> Dict[str, Any]:
+    """
+    Compare les deltas A-B entre les deux conditions
+    dans un plan intra-sujet.
+
+    La valeur p est renvoyée à titre descriptif.
+    La validation selon un seuil d'effet est réalisée
+    par validate_manipulation.
+    """
+
+    required = {
+        "participant",
+        "plasticity",
+        "delta",
+    }
+
+    missing = required - set(delta.columns)
+
+    if missing:
+        raise ValueError(
+            f"Colonnes manquantes : {sorted(missing)}"
+        )
+
+    data = delta.loc[
+        ~_is_missing_label(delta["participant"])
+        & ~_is_missing_label(delta["plasticity"])
+        & ~delta["delta"].isna()
+    ].copy()
+
+    observed_groups = set(data["plasticity"])
+
+    unknown_groups = (
+        observed_groups - set(GROUPS)
+    )
+
+    if unknown_groups:
+        raise ValueError(
+            "Conditions non reconnues : "
+            f"{list(unknown_groups)}"
+        )
+
+    missing_groups = (
+        set(GROUPS) - observed_groups
+    )
+
+    if missing_groups:
+        raise ValueError(
+            "Groupe(s) manquant(s) : "
+            f"{list(missing_groups)}"
+        )
+
+    wide = (
+        data.pivot(
+            index="participant",
+            columns="plasticity",
+            values="delta",
+        )
+        .dropna(subset=list(GROUPS))
+    )
+
+    if len(wide) < 2:
+        raise ValueError(
+            "Au moins deux participants complets "
+            "sont nécessaires."
+        )
+
+    control = wide[
+        "plasticity_control"
+    ].to_numpy(dtype=float)
+
+    perturbed = wide[
+        "plasticity_perturbed"
+    ].to_numpy(dtype=float)
+
+    difference = control - perturbed
+
+    t_stat, p_value = stats.ttest_rel(
+        control,
+        perturbed,
+    )
+
+    difference_sd = difference.std(ddof=1)
+
+    cohen_dz = (
+        difference.mean() / difference_sd
+        if difference_sd > 0
+        else np.nan
+    )
+
+    return {
+        "n": int(len(wide)),
+        "delta_control": float(
+            control.mean()
+        ),
+        "delta_perturbed": float(
+            perturbed.mean()
+        ),
+        "t": float(t_stat),
+        "p": float(p_value),
+        "cohen_dz": float(cohen_dz),
+    }
+
+
 def prepare_paired_data(
     df: pd.DataFrame,
     plasticity_col: str = "plasticity_index",
@@ -37,28 +201,17 @@ def prepare_paired_data(
     """
     Prépare les données pour une comparaison intra-sujet.
 
-    Parameters
-    ----------
     nan_policy:
         "omit_trials":
-            les mesures NaN sont ignorées au niveau des essais.
+            ignore les mesures NaN au niveau des essais.
 
         "exclude_participant":
-            tout participant possédant au moins une mesure NaN
-            est exclu de l'analyse.
+            exclut tout participant possédant au moins
+            une mesure NaN.
 
     min_valid_per_condition:
-        Nombre minimal de mesures valides requis par participant
-        et par condition.
-
-    Returns
-    -------
-    paired:
-        DataFrame avec une ligne par participant complet et deux
-        colonnes de condition.
-
-    report:
-        Informations sur les données exclues ou manquantes.
+        nombre minimal de mesures valides requis par
+        participant et par condition.
     """
 
     if nan_policy not in {
@@ -103,24 +256,36 @@ def prepare_paired_data(
         plasticity_col
     ].isna()
 
-    nonmissing_condition_mask = (
+    valid_condition_mask = (
         ~missing_condition_mask
     )
 
     observed_groups = set(
         data.loc[
-            nonmissing_condition_mask,
+            valid_condition_mask,
             group_col,
         ].dropna()
     )
 
-    unknown_groups = observed_groups - set(GROUPS)
+    unknown_groups = (
+        observed_groups - set(GROUPS)
+    )
 
     if unknown_groups:
         raise ValueError(
             "Conditions non reconnues : "
             f"{list(unknown_groups)}. "
             f"Conditions attendues : {list(GROUPS)}."
+        )
+
+    missing_expected_groups = (
+        set(GROUPS) - observed_groups
+    )
+
+    if missing_expected_groups:
+        raise ValueError(
+            "Groupe(s) manquant(s) : "
+            f"{list(missing_expected_groups)}"
         )
 
     valid_id_condition_mask = (
@@ -266,25 +431,8 @@ def validate_manipulation(
     """
     Valide une manipulation dans un plan intra-sujet.
 
-    La validation repose sur un seuil d'effet préenregistré,
+    La décision repose sur un seuil d'effet préenregistré,
     et non sur p < 0,05.
-
-    effect_metric:
-        "cohen_dz"
-            effet standardisé apparié ;
-
-        "raw_mean_difference"
-            différence moyenne brute.
-
-    expected_direction:
-        "control_gt_perturbed"
-            l'indice doit être plus élevé dans le contrôle ;
-
-        "perturbed_gt_control"
-            l'indice doit être plus élevé dans la condition perturbée ;
-
-        "two_sided"
-            seule la valeur absolue de l'effet est considérée.
     """
 
     if min_effect is None:
@@ -292,9 +440,9 @@ def validate_manipulation(
             "Un seuil d'effet préenregistré doit être fourni."
         )
 
-    if min_effect <= 0:
+    if not np.isfinite(min_effect) or min_effect <= 0:
         raise ValueError(
-            "Le seuil d'effet doit être strictement positif."
+            "Le seuil d'effet doit être fini et strictement positif."
         )
 
     valid_metrics = {
