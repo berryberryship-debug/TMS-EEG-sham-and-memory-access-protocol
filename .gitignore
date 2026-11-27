@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.DS_Store
+
+data/raw/
+data/derivatives/
+results/
+
+*.npy
+*.npz
+*.edf
+*.bdf
+*.fif
