@@ -6,70 +6,102 @@
 #   - différence moyenne brute ;
 #   - Cohen dz.
 #
-# Le bootstrap est percentile et rééchantillonne les participants,
-# c'est-à-dire les différences intra-sujet.
+# Le bootstrap est celui de plasticity_v13_1.py :
+#   - rééchantillonnage des participants ;
+#   - différence control - perturbed ;
+#   - intervalle percentile ;
+#   - minimum de réplications valides imposé par V13.1.
 #
-# Scénarios :
-#   familles = normal, skewed, heavy_tail, outlier,
-#               low_variance, constant
-#   n = 2, 3, 5, 10, 20, 50
-#   target_dz = 0, 0.2, 0.5, 0.8
-#   missingness = 0 %, 10 % MCAR cellule
+# L'audit appelle directement :
+#   prepare_paired_data()
+#   validate_manipulation()
 #
-# Seuils préspécifiés :
-#   raw_mean_difference : 0.3
-#   cohen_dz             : 0.5
-#   direction            : control_gt_perturbed
+# Aucune estimation ponctuelle n'est reconstruite indépendamment
+# de la sortie V13.1.
+#
+# Familles :
+#   normal
+#   skewed
+#   heavy_tail
+#   outlier
+#   low_variance
+#   constant
+#
+# n :
+#   2, 3, 5, 10, 20, 50
+#
+# target_dz :
+#   0.0, 0.2, 0.5, 0.8
+#
+# Missingness :
+#   0 %, 10 %
+#
+# Seuils préenregistrés :
+#   raw_mean_difference = 0.3
+#   cohen_dz             = 0.5
+#
+# Direction attendue :
+#   control_gt_perturbed
 #
 # IMPORTANT :
-# Ce script est un AUDIT de comportement statistique de V13.1.
-# Il ne constitue pas à lui seul une preuve que V13.1 est correcte.
+# Le volume par défaut est volontairement identique au protocole
+# initial, mais il est très élevé :
 #
-# Sorties :
+#   288 scénarios
+#   x 5000 simulations
+#   x 2 métriques
+#   x 5000 réplications bootstrap
+#
+# soit potentiellement des milliards de rééchantillonnages.
+#
+# Le script estime le volume avant exécution et exige --force-large
+# pour lancer une configuration dépassant le seuil de sécurité.
+#
+# Les résultats sont écrits dans :
+#
 #   <prefix>_details.csv
 #   <prefix>_summary.csv
 #   <prefix>_stability_details.csv
 #   <prefix>_stability_dataset_summary.csv
 #   <prefix>_stability_summary.csv
+#   <prefix>_report.txt
 #
-# Exemple :
-#   python audit_monte_carlo.py
-#
-# Pour un essai rapide :
-#   python audit_monte_carlo.py \
-#       --n-simulations 10 \
-#       --n-bootstrap 1000 \
-#       --stability-datasets 1 \
-#       --stability-seeds 10 \
-#       --output-prefix audit_smoke
-#
-# ----------------------------------------------------------------------
+# Version de référence :
+#   plasticity_v13_1.__version__ == "13.1"
+
 
 from __future__ import annotations
 
+
 import argparse
 import math
-import os
 import sys
-import time
+import traceback
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
 
 import numpy as np
 import pandas as pd
 
-import plasticity_v13_1 as v13
+
+try:
+    import plasticity_v13_1 as v13
+except ImportError as exc:
+    raise SystemExit(
+        "Impossible d'importer plasticity_v13_1.py. "
+        "Le fichier doit être accessible depuis le même répertoire "
+        "que cet audit."
+    ) from exc
 
 
-# ======================================================================
-# CONFIGURATION
-# ======================================================================
+# ============================================================
+# CONFIGURATION DU PROTOCOLE
+# ============================================================
+
+PROTOCOL_VERSION = "V13.1-MC-AUDIT"
 
 EXPECTED_V13_VERSION = "13.1"
-
-METRICS = (
-    "raw_mean_difference",
-    "cohen_dz",
-)
 
 FAMILIES = (
     "normal",
@@ -80,7 +112,7 @@ FAMILIES = (
     "constant",
 )
 
-N_VALUES = (
+SAMPLE_SIZES = (
     2,
     3,
     5,
@@ -89,433 +121,419 @@ N_VALUES = (
     50,
 )
 
-TARGET_DZ_VALUES = (
+TARGET_DZ = (
     0.0,
     0.2,
     0.5,
     0.8,
 )
 
-MISSING_RATES = (
+MISSINGNESS_LEVELS = (
     0.0,
     0.10,
 )
 
-MIN_BOOTSTRAP_VALID_RATE = 0.80
-MIN_BOOTSTRAP_VALID_ABSOLUTE = 100
+EFFECT_METRICS = (
+    "raw_mean_difference",
+    "cohen_dz",
+)
 
-MIN_EFFECT_RAW_MEAN_DIFFERENCE = 0.3
-MIN_EFFECT_COHEN_DZ = 0.5
+MIN_EFFECT_BY_METRIC = {
+    "raw_mean_difference": 0.3,
+    "cohen_dz": 0.5,
+}
 
 EXPECTED_DIRECTION = "control_gt_perturbed"
 
-DEFAULT_N_SIMULATIONS = 5000
-DEFAULT_N_BOOTSTRAP = 5000
+CI_LEVEL = 0.95
 
-DEFAULT_STABILITY_DATASETS = 5
-DEFAULT_STABILITY_SEEDS = 100
+NAN_POLICY = "omit_trials"
+
+MIN_VALID_PER_CONDITION = 1
+
+DEFAULT_N_SIMULATIONS = 5000
+
+DEFAULT_N_BOOTSTRAP = 5000
 
 DEFAULT_SEED = 20261128
 
-GROUP_CONTROL = "plasticity_control"
-GROUP_PERTURBED = "plasticity_perturbed"
+DEFAULT_N_STABILITY_DATASETS = 5
+
+DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS = 100
+
+# Le V13.1 accepte >= 1000.
+MIN_AUDIT_BOOTSTRAP = 1000
+
+# Limite de sécurité pour éviter un lancement accidentel
+# représentant un nombre gigantesque de rééchantillonnages.
+MAX_ESTIMATED_BOOTSTRAP_RESAMPLES = 100_000_000
+
+# Les détails complets peuvent être volumineux.
+WRITE_DETAILS = True
 
 
-# ======================================================================
-# UTILITAIRES
-# ======================================================================
+# ============================================================
+# OUTILS GÉNÉRAUX
+# ============================================================
 
-def _as_float(value: Any) -> Optional[float]:
-    """Convertit proprement une valeur en float ou retourne None."""
+def _is_nan(value: Any) -> bool:
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+    return result if math.isfinite(result) else float("nan")
+
+
+def _safe_bool(value: Any) -> Optional[bool]:
     if value is None:
         return None
 
     try:
-        result = float(value)
-    except (TypeError, ValueError):
-        return None
-
-    if not np.isfinite(result):
-        return None
-
-    return result
-
-
-def _as_bool(value: Any) -> Optional[bool]:
-    """Convertit proprement une valeur booléenne ou retourne None."""
-    if value is None:
-        return None
-
-    if isinstance(value, (bool, np.bool_)):
         return bool(value)
-
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-
-        if normalized in {
-            "true",
-            "1",
-            "yes",
-            "oui",
-            "available",
-            "disponible",
-        }:
-            return True
-
-        if normalized in {
-            "false",
-            "0",
-            "no",
-            "non",
-            "unavailable",
-            "indisponible",
-        }:
-            return False
-
-    return None
+    except Exception:
+        return None
 
 
-def _safe_mean(values: Iterable[float]) -> float:
-    """Moyenne NaN-safe."""
-    values = list(values)
+def _format_pct(value: Any) -> str:
+    value = _safe_float(value)
 
-    if not values:
-        return float("nan")
+    if not math.isfinite(value):
+        return "NA"
 
-    array = np.asarray(values, dtype=float)
-
-    if array.size == 0:
-        return float("nan")
-
-    return float(np.nanmean(array))
+    return f"{100.0 * value:.2f}%"
 
 
-def _safe_std(values: Iterable[float], ddof: int = 1) -> float:
-    """Écart-type NaN-safe."""
-    values = list(values)
+def _format_float(value: Any, digits: int = 6) -> str:
+    value = _safe_float(value)
 
-    if not values:
-        return float("nan")
+    if not math.isfinite(value):
+        return "NA"
 
-    array = np.asarray(values, dtype=float)
-    finite = array[np.isfinite(array)]
-
-    if finite.size <= ddof:
-        return float("nan")
-
-    return float(np.std(finite, ddof=ddof))
+    return f"{value:.{digits}f}"
 
 
-def _percentile(values: Iterable[float], q: float) -> float:
-    """Percentile NaN-safe."""
-    values = list(values)
-
-    if not values:
-        return float("nan")
-
-    array = np.asarray(values, dtype=float)
-    finite = array[np.isfinite(array)]
-
-    if finite.size == 0:
-        return float("nan")
-
-    return float(np.percentile(finite, q))
-
-
-def _cohen_dz(differences: np.ndarray) -> float:
+def _safe_relative_seed(base_seed: int, *components: int) -> int:
     """
-    Calcule Cohen dz sur les différences appariées.
-
-    dz = moyenne(D) / SD(D)
-
-    avec SD échantillonnal, ddof=1.
+    Construit un seed déterministe sans dépendre de hash().
     """
-    differences = np.asarray(differences, dtype=float)
 
-    if differences.ndim != 1:
-        raise ValueError("differences doit être un vecteur 1-D.")
+    value = int(base_seed) & 0xFFFFFFFF
 
-    differences = differences[np.isfinite(differences)]
+    for component in components:
+        value = (
+            value * 1664525
+            + int(component) * 1013904223
+            + 374761393
+        ) & 0xFFFFFFFF
 
-    if differences.size < 2:
-        return float("nan")
-
-    sd = float(np.std(differences, ddof=1))
-
-    if not np.isfinite(sd) or sd == 0.0:
-        return float("nan")
-
-    return float(np.mean(differences) / sd)
+    return int(value)
 
 
-def _raw_mean_difference(differences: np.ndarray) -> float:
-    """Calcule la différence moyenne brute."""
-    differences = np.asarray(differences, dtype=float)
+def _metric_threshold(metric: str) -> float:
+    if metric not in MIN_EFFECT_BY_METRIC:
+        raise ValueError(
+            f"Métrique inconnue : {metric}"
+        )
 
-    finite = differences[np.isfinite(differences)]
-
-    if finite.size == 0:
-        return float("nan")
-
-    return float(np.mean(finite))
+    return float(MIN_EFFECT_BY_METRIC[metric])
 
 
-# ======================================================================
-# SEUILS
-# ======================================================================
-
-def threshold_for_metric(metric: str) -> float:
-    """Retourne le seuil préspécifié correspondant à la métrique."""
-    if metric == "raw_mean_difference":
-        return MIN_EFFECT_RAW_MEAN_DIFFERENCE
-
-    if metric == "cohen_dz":
-        return MIN_EFFECT_COHEN_DZ
-
-    raise ValueError(f"Métrique inconnue : {metric}")
-
-
-# ======================================================================
+# ============================================================
 # VALIDATION DE L'ENVIRONNEMENT V13.1
-# ======================================================================
+# ============================================================
 
-def verify_v13_environment() -> Dict[str, Any]:
+def validate_v13_environment() -> None:
     """
-    Vérifie que le module importé est bien V13.1 et que les fonctions
-    nécessaires sont présentes.
-    """
-    module_path = os.path.abspath(getattr(v13, "__file__", ""))
+    Vérifie explicitement que l'audit utilise bien V13.1.
 
-    version = getattr(v13, "__version__", None)
+    L'audit ne tente pas de fonctionner avec une API approximative.
+    """
+
+    observed_version = getattr(
+        v13,
+        "__version__",
+        None,
+    )
+
+    if observed_version != EXPECTED_V13_VERSION:
+        raise RuntimeError(
+            "Version incompatible de plasticity_v13_1 : "
+            f"{observed_version!r}. "
+            f"Version attendue : {EXPECTED_V13_VERSION!r}."
+        )
 
     required_functions = (
         "prepare_paired_data",
         "validate_manipulation",
     )
 
-    missing_functions = [
+    missing = [
         name
         for name in required_functions
-        if not callable(getattr(v13, name, None))
+        if not hasattr(v13, name)
     ]
 
-    version_ok = version == EXPECTED_V13_VERSION
-
-    path_ok = bool(module_path)
-
-    result = {
-        "module_path": module_path,
-        "version": version,
-        "expected_version": EXPECTED_V13_VERSION,
-        "version_ok": version_ok,
-        "path_ok": path_ok,
-        "missing_functions": missing_functions,
-        "environment_ok": (
-            path_ok
-            and version_ok
-            and len(missing_functions) == 0
-        ),
-    }
-
-    return result
+    if missing:
+        raise RuntimeError(
+            "API V13.1 incomplète. Fonctions absentes : "
+            f"{missing}"
+        )
 
 
-# ======================================================================
+# ============================================================
 # GÉNÉRATION DES DIFFÉRENCES VRAIES
-# ======================================================================
+# ============================================================
 
 def generate_differences(
-    rng: np.random.Generator,
-    n: int,
     family: str,
+    n: int,
     target_dz: float,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, float, Optional[float]]:
     """
     Génère les différences vraies :
 
-        D_i = Y_control - Y_perturbed
+        difference = control - perturbed
 
-    Pour les familles non constantes :
+    Retourne :
 
-        true_mean = target_dz * true_sd
+        differences
+        true_raw_effect
+        true_dz
 
-    avec true_sd = 1 pour toutes les familles sauf low_variance.
+    Pour les familles non constantes, target_dz représente
+    la taille d'effet théorique visée.
 
-    Pour les distributions symétriques ou centrées, le déplacement de
-    la moyenne est ajouté directement aux différences.
+    Pour la famille constant :
+        - la différence est constante ;
+        - la différence moyenne est définie ;
+        - Cohen dz est mathématiquement indéfini.
     """
 
-    if n < 2:
-        raise ValueError("n doit être >= 2.")
-
     if family not in FAMILIES:
-        raise ValueError(f"Famille inconnue : {family}")
-
-    if family == "constant":
-        raw_effect = float(target_dz)
-
-        differences = np.full(
-            n,
-            raw_effect,
-            dtype=float,
+        raise ValueError(
+            f"Famille inconnue : {family}"
         )
 
-        metadata = {
-            "true_raw_effect": raw_effect,
-            "true_dz": None,
-            "true_sd": 0.0,
-            "distribution": "constant",
-            "outlier_probability": 0.0,
-            "outlier_amplitude": 0.0,
-        }
+    if n < 2:
+        raise ValueError(
+            "n doit être >= 2."
+        )
 
-        return differences, metadata
-
-    if family == "low_variance":
-        true_sd = 1e-6
-    else:
+    if family == "normal":
         true_sd = 1.0
 
-    true_raw_effect = float(target_dz * true_sd)
-
-    # --------------------------------------------------------------
-    # NORMAL
-    # --------------------------------------------------------------
-    if family == "normal":
-        noise = rng.normal(
+        centered_noise = rng.normal(
             loc=0.0,
             scale=true_sd,
             size=n,
         )
 
-    # --------------------------------------------------------------
-    # SKEWED
-    # --------------------------------------------------------------
+        differences = (
+            centered_noise
+            + target_dz * true_sd
+        )
+
+        true_raw_effect = target_dz * true_sd
+        true_dz = target_dz
+
     elif family == "skewed":
-        # Exponentielle centrée :
-        #
-        # X ~ Exp(1)
-        # E[X] = 1
-        # SD[X] = 1
-        #
-        # X - 1 est donc centrée avec SD = 1.
-        noise = rng.exponential(
-            scale=true_sd,
-            size=n,
-        ) - true_sd
+        true_sd = 1.0
 
-    # --------------------------------------------------------------
-    # HEAVY TAIL
-    # --------------------------------------------------------------
-    elif family == "heavy_tail":
-        # Student-t avec 3 degrés de liberté.
-        #
-        # Pour df=3, la variance existe mais les queues sont lourdes.
-        # Var(t_3) = 3 / (3 - 2) = 3.
-        #
-        # Division par sqrt(3) permet de ramener la variance théorique
-        # à 1.
-        raw = rng.standard_t(
-            df=3,
-            size=n,
-        )
-
-        noise = raw / math.sqrt(3.0)
-        noise *= true_sd
-
-    # --------------------------------------------------------------
-    # OUTLIER
-    # --------------------------------------------------------------
-    elif family == "outlier":
-        p_outlier = 0.02
-        amplitude = 5.0 * true_sd
-
-        # Pour conserver une variance théorique totale proche de
-        # true_sd² :
-        #
-        # base_variance + p * amplitude² = true_sd²
-        #
-        # donc :
-        #
-        # base_variance = true_sd² - p * amplitude²
-        #
-        base_variance = (
-            true_sd ** 2
-            - p_outlier * amplitude ** 2
-        )
-
-        if base_variance <= 0:
-            raise ValueError(
-                "La variance de base devient non positive "
-                "dans la famille outlier."
+        centered_noise = (
+            rng.exponential(
+                scale=1.0,
+                size=n,
             )
-
-        noise = rng.normal(
-            loc=0.0,
-            scale=math.sqrt(base_variance),
-            size=n,
+            - 1.0
         )
 
-        is_outlier = rng.random(n) < p_outlier
+        differences = (
+            centered_noise
+            + target_dz * true_sd
+        )
+
+        true_raw_effect = target_dz * true_sd
+        true_dz = target_dz
+
+    elif family == "heavy_tail":
+        true_sd = 1.0
+
+        # t(df=3) possède une variance théorique de 3.
+        # Division par sqrt(3) donne une variance théorique 1.
+        centered_noise = (
+            rng.standard_t(
+                df=3,
+                size=n,
+            )
+            / math.sqrt(3.0)
+        )
+
+        differences = (
+            centered_noise
+            + target_dz * true_sd
+        )
+
+        true_raw_effect = target_dz * true_sd
+        true_dz = target_dz
+
+    elif family == "outlier":
+        # Mélange :
+        #   98 % : bruit normal de variance 0.5
+        #    2 % : valeurs ±5
+        #
+        # La variance totale théorique est :
+        #
+        #   0.98 * 0.5 + 0.02 * 25 = 0.99
+        #
+        # Cette famille constitue donc un stress-test
+        # de sensibilité aux observations extrêmes.
+        #
+        # La moyenne théorique du bruit reste nulle.
+
+        p_outlier = 0.02
+        outlier_amplitude = 5.0
+        base_sd = math.sqrt(0.5)
+
+        is_outlier = (
+            rng.random(size=n) < p_outlier
+        )
+
+        centered_noise = rng.normal(
+            loc=0.0,
+            scale=base_sd,
+            size=n,
+        )
 
         signs = rng.choice(
             np.array([-1.0, 1.0]),
             size=n,
         )
 
-        noise[is_outlier] += (
-            signs[is_outlier] * amplitude
+        centered_noise[is_outlier] = (
+            signs[is_outlier]
+            * outlier_amplitude
         )
+
+        # Ecart-type théorique du mélange.
+        theoretical_variance = (
+            (1.0 - p_outlier) * 0.5
+            + p_outlier * outlier_amplitude**2
+        )
+
+        true_sd = math.sqrt(
+            theoretical_variance
+        )
+
+        differences = (
+            centered_noise
+            + target_dz * true_sd
+        )
+
+        true_raw_effect = target_dz * true_sd
+        true_dz = target_dz
+
+    elif family == "low_variance":
+        true_sd = 1e-6
+
+        centered_noise = rng.normal(
+            loc=0.0,
+            scale=true_sd,
+            size=n,
+        )
+
+        differences = (
+            centered_noise
+            + target_dz * true_sd
+        )
+
+        true_raw_effect = target_dz * true_sd
+        true_dz = target_dz
+
+    elif family == "constant":
+        # Ici Cohen dz n'est pas défini car sd = 0.
+        #
+        # La différence moyenne brute reste définie.
+        #
+        # target_dz est conservé comme étiquette de scénario
+        # mais n'est PAS présenté comme un Cohen dz réel.
+        differences = np.full(
+            n,
+            float(target_dz),
+            dtype=float,
+        )
+
+        true_raw_effect = float(target_dz)
+        true_dz = None
 
     else:
         raise AssertionError(
-            f"Famille non traitée : {family}"
+            "Famille non traitée."
         )
 
-    differences = (
-        true_raw_effect
-        + noise
+    differences = np.asarray(
+        differences,
+        dtype=float,
     )
 
-    metadata = {
-        "true_raw_effect": true_raw_effect,
-        "true_dz": float(target_dz),
-        "true_sd": true_sd,
-        "distribution": family,
-        "outlier_probability": (
-            0.02 if family == "outlier" else 0.0
+    if differences.shape != (n,):
+        raise RuntimeError(
+            "La génération des différences a produit "
+            "une forme inattendue."
+        )
+
+    if not np.isfinite(differences).all():
+        raise RuntimeError(
+            "La génération des différences a produit "
+            "des valeurs non finies."
+        )
+
+    return (
+        differences,
+        float(true_raw_effect),
+        (
+            None
+            if true_dz is None
+            else float(true_dz)
         ),
-        "outlier_amplitude": (
-            5.0 * true_sd if family == "outlier" else 0.0
-        ),
-    }
-
-    return differences.astype(float), metadata
+    )
 
 
-# ======================================================================
-# CONSTRUCTION DU DATAFRAME V13.1
-# ======================================================================
+# ============================================================
+# CONSTRUCTION DU DATAFRAME LONG
+# ============================================================
 
 def build_paired_dataframe(
     differences: np.ndarray,
-    missing_rate: float,
+    missingness: float,
     rng: np.random.Generator,
 ) -> pd.DataFrame:
     """
-    Construit un dataframe long avec les deux conditions.
+    Construit le format long attendu directement par V13.1 :
 
-    Chaque participant possède :
+        participant
+        plasticity
+        plasticity_index
 
-        plasticity_control    = D_i
-        plasticity_perturbed  = 0
+    Le contrôle contient les différences générées.
+    Le groupe perturbé contient zéro.
 
-    de sorte que :
+    Ainsi :
 
-        control - perturbed = D_i
+        control - perturbed
+        =
+        differences
 
-    Le missingness est ensuite appliqué cellule par cellule,
-    indépendamment, selon un mécanisme MCAR.
+    La missingness est appliquée au niveau cellule,
+    indépendamment pour chaque observation.
     """
 
     differences = np.asarray(
@@ -523,368 +541,57 @@ def build_paired_dataframe(
         dtype=float,
     )
 
-    n = differences.size
+    n = len(differences)
 
-    df = pd.DataFrame(
-        {
-            "participant_id": np.arange(
-                1,
-                n + 1,
-                dtype=int,
-            ),
-            "condition": np.repeat(
-                [
-                    GROUP_CONTROL,
-                    GROUP_PERTURBED,
-                ],
-                n,
-            ),
-            "outcome": np.concatenate(
-                [
-                    differences,
-                    np.zeros(n, dtype=float),
-                ]
-            ),
-        }
+    participants = np.arange(
+        1,
+        n + 1,
+        dtype=int,
     )
 
-    if missing_rate > 0.0:
+    control = pd.DataFrame({
+        "participant": participants,
+        "plasticity": (
+            "plasticity_control"
+        ),
+        "plasticity_index": differences,
+    })
+
+    perturbed = pd.DataFrame({
+        "participant": participants,
+        "plasticity": (
+            "plasticity_perturbed"
+        ),
+        "plasticity_index": np.zeros(
+            n,
+            dtype=float,
+        ),
+    })
+
+    data = pd.concat(
+        [control, perturbed],
+        ignore_index=True,
+    )
+
+    if missingness > 0:
         missing_mask = (
-            rng.random(len(df))
-            < missing_rate
+            rng.random(len(data))
+            < missingness
         )
 
-        df.loc[
+        data.loc[
             missing_mask,
-            "outcome",
+            "plasticity_index",
         ] = np.nan
 
-    return df
+    return data
 
 
-# ======================================================================
-# EXTRACTION DES DIFFÉRENCES OBSERVÉES
-# ======================================================================
+# ============================================================
+# EXTRACTION DE LA SORTIE V13.1
+# ============================================================
 
-def extract_observed_differences(
-    df: pd.DataFrame,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """
-    Passe par prepare_paired_data() de V13.1 afin que l'audit utilise
-    réellement la même préparation de données que la validation.
-
-    La fonction retourne les différences complètes observables
-    et les métadonnées de préparation.
-    """
-
-    prepared, report = v13.prepare_paired_data(
-        df,
-        group_col="condition",
-        outcome_col="outcome",
-        subject_col="participant_id",
-    )
-
-    if not isinstance(prepared, pd.DataFrame):
-        raise TypeError(
-            "prepare_paired_data() n'a pas retourné un DataFrame."
-        )
-
-    required_columns = {
-        GROUP_CONTROL,
-        GROUP_PERTURBED,
-    }
-
-    missing_columns = (
-        required_columns
-        - set(prepared.columns)
-    )
-
-    if missing_columns:
-        raise ValueError(
-            "Colonnes attendues absentes après "
-            f"prepare_paired_data() : {sorted(missing_columns)}"
-        )
-
-    complete = prepared[
-        [
-            GROUP_CONTROL,
-            GROUP_PERTURBED,
-        ]
-    ].dropna()
-
-    if complete.empty:
-        differences = np.array([], dtype=float)
-    else:
-        differences = (
-            complete[GROUP_CONTROL].to_numpy(dtype=float)
-            - complete[GROUP_PERTURBED].to_numpy(dtype=float)
-        )
-
-    metadata = {
-        "n_prepared": int(len(prepared)),
-        "n_complete": int(len(complete)),
-        "prepare_report": report,
-    }
-
-    return differences, metadata
-
-
-# ======================================================================
-# VRAIS PARAMÈTRES
-# ======================================================================
-
-def true_effect_for_metric(
-    metric: str,
-    generation_metadata: Dict[str, Any],
-) -> Optional[float]:
-    """Retourne le paramètre vrai correspondant à la métrique."""
-
-    if metric == "raw_mean_difference":
-        return _as_float(
-            generation_metadata["true_raw_effect"]
-        )
-
-    if metric == "cohen_dz":
-        return _as_float(
-            generation_metadata["true_dz"]
-        )
-
-    raise ValueError(
-        f"Métrique inconnue : {metric}"
-    )
-
-
-# ======================================================================
-# NORMALISATION DE LA SORTIE V13.1
-# ======================================================================
-
-def normalize_v13_result(
-    result: Any,
-) -> Dict[str, Any]:
-    """
-    Normalise la sortie de validate_manipulation() sans supposer
-    qu'un seul nom de clé est utilisé.
-
-    IMPORTANT :
-    aucune estimation n'est reconstruite ici à partir des données.
-    Les estimations doivent provenir de la sortie V13.1 elle-même.
-    """
-
-    if not isinstance(result, dict):
-        return {
-            "raw_result_type": type(result).__name__,
-            "point_estimate": None,
-            "ci_low": None,
-            "ci_high": None,
-            "bootstrap_valid": None,
-            "bootstrap_valid_rate": None,
-            "bootstrap_requested": None,
-            "bootstrap_error": None,
-            "validation_valid": None,
-            "reason": "result_not_dict",
-            "available": False,
-        }
-
-    point_keys = (
-        "point_estimate",
-        "effect_value",
-        "estimate",
-        "observed_effect",
-        "effect_estimate",
-    )
-
-    ci_low_keys = (
-        "ci_low",
-        "lower",
-        "ci_lower",
-        "confidence_interval_low",
-    )
-
-    ci_high_keys = (
-        "ci_high",
-        "upper",
-        "ci_upper",
-        "confidence_interval_high",
-    )
-
-    valid_keys = (
-        "bootstrap_valid",
-        "n_bootstrap_valid",
-        "valid_bootstrap",
-    )
-
-    rate_keys = (
-        "bootstrap_valid_rate",
-        "valid_rate",
-        "bootstrap_rate",
-    )
-
-    requested_keys = (
-        "bootstrap_requested",
-        "n_bootstrap",
-        "requested_bootstrap",
-    )
-
-    validation_keys = (
-        "valide",
-        "valid",
-        "validation_valid",
-    )
-
-    reason_keys = (
-        "reason",
-        "validation_reason",
-        "message",
-    )
-
-    error_keys = (
-        "bootstrap_error",
-        "bootstrap_failed",
-    )
-
-    def first_value(keys: Tuple[str, ...]) -> Any:
-        for key in keys:
-            if key in result:
-                return result[key]
-        return None
-
-    point = _as_float(
-        first_value(point_keys)
-    )
-
-    ci_low = _as_float(
-        first_value(ci_low_keys)
-    )
-
-    ci_high = _as_float(
-        first_value(ci_high_keys)
-    )
-
-    bootstrap_valid_raw = first_value(valid_keys)
-
-    if bootstrap_valid_raw is not None:
-        try:
-            bootstrap_valid = int(
-                bootstrap_valid_raw
-            )
-        except (TypeError, ValueError):
-            bootstrap_valid = None
-    else:
-        bootstrap_valid = None
-
-    bootstrap_requested_raw = first_value(
-        requested_keys
-    )
-
-    if bootstrap_requested_raw is not None:
-        try:
-            bootstrap_requested = int(
-                bootstrap_requested_raw
-            )
-        except (TypeError, ValueError):
-            bootstrap_requested = None
-    else:
-        bootstrap_requested = None
-
-    bootstrap_valid_rate = _as_float(
-        first_value(rate_keys)
-    )
-
-    if (
-        bootstrap_valid_rate is None
-        and bootstrap_valid is not None
-        and bootstrap_requested not in (
-            None,
-            0,
-        )
-    ):
-        bootstrap_valid_rate = (
-            bootstrap_valid
-            / bootstrap_requested
-        )
-
-    bootstrap_error = _as_bool(
-        first_value(error_keys)
-    )
-
-    validation_valid = _as_bool(
-        first_value(validation_keys)
-    )
-
-    reason = first_value(
-        reason_keys
-    )
-
-    ci_available = (
-        ci_low is not None
-        and ci_high is not None
-    )
-
-    if bootstrap_valid_rate is not None:
-        bootstrap_available = (
-            bootstrap_valid_rate
-            >= MIN_BOOTSTRAP_VALID_RATE
-        )
-    elif bootstrap_valid is not None:
-        if bootstrap_requested is not None:
-            bootstrap_available = (
-                bootstrap_valid
-                >= max(
-                    MIN_BOOTSTRAP_VALID_ABSOLUTE,
-                    math.ceil(
-                        MIN_BOOTSTRAP_VALID_RATE
-                        * bootstrap_requested
-                    ),
-                )
-            )
-        else:
-            bootstrap_available = None
-    else:
-        bootstrap_available = None
-
-    if bootstrap_error is None:
-        bootstrap_error_status = (
-            "not_reported"
-        )
-    elif bootstrap_error:
-        bootstrap_error_status = (
-            "reported_error"
-        )
-    else:
-        bootstrap_error_status = (
-            "reported_no_error"
-        )
-
-    return {
-        "raw_result_type": type(result).__name__,
-        "point_estimate": point,
-        "ci_low": ci_low,
-        "ci_high": ci_high,
-        "ci_available": ci_available,
-        "bootstrap_valid": bootstrap_valid,
-        "bootstrap_valid_rate": bootstrap_valid_rate,
-        "bootstrap_requested": bootstrap_requested,
-        "bootstrap_available": bootstrap_available,
-        "bootstrap_error": bootstrap_error,
-        "bootstrap_error_status": (
-            bootstrap_error_status
-        ),
-        "validation_valid": validation_valid,
-        "reason": reason,
-        "available": (
-            point is not None
-            or ci_available
-            or validation_valid is not None
-        ),
-        "raw_result": result,
-    }
-
-
-# ======================================================================
-# APPEL À V13.1
-# ======================================================================
-
-def call_v13_validation(
+def run_v13_validation(
     df: pd.DataFrame,
     metric: str,
     bootstrap_seed: int,
@@ -893,1780 +600,2112 @@ def call_v13_validation(
     """
     Appelle directement validate_manipulation().
 
-    Toute exception est enregistrée comme erreur d'audit,
-    sans la transformer silencieusement en résultat statistique.
+    Aucun alias de noms de paramètres ou de résultats n'est utilisé.
     """
 
-    threshold = threshold_for_metric(
+    threshold = _metric_threshold(
         metric
     )
 
-    try:
-        result = v13.validate_manipulation(
-            df,
-            effect_metric=metric,
-            min_effect=threshold,
-            expected_direction=EXPECTED_DIRECTION,
-            group_col="condition",
-            outcome_col="outcome",
-            subject_col="participant_id",
-            n_bootstrap=n_bootstrap,
-            bootstrap_seed=bootstrap_seed,
-        )
-
-        normalized = normalize_v13_result(
-            result
-        )
-
-        normalized["exception"] = None
-        normalized["exception_type"] = None
-
-        return normalized
-
-    except Exception as exc:
-        return {
-            "raw_result_type": None,
-            "point_estimate": None,
-            "ci_low": None,
-            "ci_high": None,
-            "ci_available": False,
-            "bootstrap_valid": None,
-            "bootstrap_valid_rate": None,
-            "bootstrap_requested": n_bootstrap,
-            "bootstrap_available": None,
-            "bootstrap_error": None,
-            "bootstrap_error_status": (
-                "indeterminable"
-            ),
-            "validation_valid": None,
-            "reason": "exception",
-            "available": False,
-            "raw_result": None,
-            "exception": str(exc),
-            "exception_type": type(exc).__name__,
-        }
-
-
-# ======================================================================
-# ÉVALUATION DE LA COUVERTURE
-# ======================================================================
-
-def coverage_status(
-    true_effect: Optional[float],
-    ci_low: Optional[float],
-    ci_high: Optional[float],
-) -> Optional[bool]:
-    """
-    Détermine si l'intervalle couvre le paramètre vrai.
-
-    Si le paramètre vrai ou l'IC est indisponible :
-    résultat = None.
-
-    Une couverture indisponible n'est pas convertie en False
-    à ce niveau. Le résumé pourra ensuite distinguer :
-        - couvert ;
-        - non couvert ;
-        - indéterminable.
-    """
-
-    if (
-        true_effect is None
-        or ci_low is None
-        or ci_high is None
-    ):
-        return None
-
-    return (
-        ci_low <= true_effect <= ci_high
+    result = v13.validate_manipulation(
+        df=df,
+        plasticity_col="plasticity_index",
+        group_col="plasticity",
+        participant_col="participant",
+        min_effect=threshold,
+        effect_metric=metric,
+        expected_direction=(
+            EXPECTED_DIRECTION
+        ),
+        nan_policy=NAN_POLICY,
+        min_valid_per_condition=(
+            MIN_VALID_PER_CONDITION
+        ),
+        ci_level=CI_LEVEL,
+        n_bootstrap=n_bootstrap,
+        seed=bootstrap_seed,
     )
 
+    if not isinstance(result, dict):
+        raise TypeError(
+            "validate_manipulation() doit retourner "
+            "un dictionnaire."
+        )
 
-# ======================================================================
+    return result
+
+
+# ============================================================
+# CONTRÔLE DU SCHÉMA DE SORTIE V13.1
+# ============================================================
+
+REQUIRED_RESULT_KEYS = {
+    "effect_value",
+    "effect_metric",
+    "effect_threshold",
+    "ci_available",
+    "ci_low",
+    "ci_high",
+    "n_bootstrap_requested",
+    "n_bootstrap_valid",
+    "bootstrap_valid_rate",
+    "valide",
+}
+
+
+def validate_result_schema(
+    result: Dict[str, Any],
+) -> None:
+    """
+    Refuse silencieusement les sorties incompatibles.
+
+    Cela évite de transformer une modification de V13.1
+    en résultat artificiellement valide de l'audit.
+    """
+
+    missing = (
+        REQUIRED_RESULT_KEYS
+        - set(result.keys())
+    )
+
+    if missing:
+        raise RuntimeError(
+            "Schéma de sortie V13.1 incompatible. "
+            f"Clés manquantes : {sorted(missing)}"
+        )
+
+
+# ============================================================
 # UNE SIMULATION
-# ======================================================================
+# ============================================================
 
 def run_one_simulation(
-    *,
     family: str,
     n: int,
     target_dz: float,
-    missing_rate: float,
-    simulation_seed: int,
-    validation_seed: int,
+    missingness: float,
+    simulation_index: int,
+    base_seed: int,
     n_bootstrap: int,
 ) -> List[Dict[str, Any]]:
     """
-    Exécute une simulation complète pour un scénario.
+    Exécute une simulation pour les deux métriques.
+
+    Une seule base de données simulée est utilisée pour les deux
+    métriques, ce qui permet une comparaison appariée des métriques
+    sur exactement le même jeu de données.
+
+    Le seed bootstrap varie avec la métrique, afin que les deux
+    appels V13.1 n'utilisent pas exactement la même séquence
+    bootstrap.
     """
 
-    simulation_rng = np.random.default_rng(
-        simulation_seed
+    data_seed = _safe_relative_seed(
+        base_seed,
+        simulation_index,
+        17,
     )
 
-    differences, generation_metadata = (
+    rng = np.random.default_rng(
+        data_seed
+    )
+
+    differences, true_raw_effect, true_dz = (
         generate_differences(
-            simulation_rng,
-            n=n,
             family=family,
+            n=n,
             target_dz=target_dz,
+            rng=rng,
         )
+    )
+
+    missing_seed = _safe_relative_seed(
+        base_seed,
+        simulation_index,
+        31,
+    )
+
+    missing_rng = np.random.default_rng(
+        missing_seed
     )
 
     df = build_paired_dataframe(
         differences=differences,
-        missing_rate=missing_rate,
-        rng=simulation_rng,
+        missingness=missingness,
+        rng=missing_rng,
     )
 
-    observed_differences, preparation_metadata = (
-        extract_observed_differences(
-            df
-        )
-    )
+    rows: List[Dict[str, Any]] = []
 
-    results: List[Dict[str, Any]] = []
-
-    for metric in METRICS:
-        true_effect = true_effect_for_metric(
-            metric,
-            generation_metadata,
-        )
-
-        validation = call_v13_validation(
-            df=df,
-            metric=metric,
-            bootstrap_seed=validation_seed,
-            n_bootstrap=n_bootstrap,
-        )
-
-        coverage = coverage_status(
-            true_effect=true_effect,
-            ci_low=validation[
-                "ci_low"
-            ],
-            ci_high=validation[
-                "ci_high"
-            ],
-        )
-
-        if (
-            validation["point_estimate"]
-            is not None
-            and true_effect is not None
-        ):
-            point_error = (
-                validation[
-                    "point_estimate"
-                ]
-                - true_effect
+    for metric_index, metric in enumerate(
+        EFFECT_METRICS
+    ):
+        true_effect = (
+            true_raw_effect
+            if metric == "raw_mean_difference"
+            else (
+                float(true_dz)
+                if true_dz is not None
+                else float("nan")
             )
-        else:
-            point_error = None
+        )
 
-        if (
-            point_error is not None
-        ):
-            squared_error = (
-                point_error ** 2
-            )
-        else:
-            squared_error = None
+        estimand_defined = math.isfinite(
+            true_effect
+        )
 
-        row = {
+        bootstrap_seed = _safe_relative_seed(
+            base_seed,
+            simulation_index,
+            101 + metric_index,
+        )
+
+        row: Dict[str, Any] = {
+            "protocol_version": (
+                PROTOCOL_VERSION
+            ),
+            "v13_version": (
+                getattr(
+                    v13,
+                    "__version__",
+                    None,
+                )
+            ),
             "family": family,
-            "n_target": n,
-            "target_dz": target_dz,
-            "missing_rate": missing_rate,
+            "n": int(n),
+            "target_dz": float(target_dz),
+            "missingness": float(
+                missingness
+            ),
+            "simulation": int(
+                simulation_index
+            ),
             "metric": metric,
-
-            "simulation_seed": (
-                simulation_seed
+            "true_effect": (
+                float(true_effect)
+                if estimand_defined
+                else float("nan")
             ),
-            "validation_seed": (
-                validation_seed
+            "estimand_defined": bool(
+                estimand_defined
             ),
-
-            "n_generated": n,
-            "n_prepared": (
-                preparation_metadata[
-                    "n_prepared"
-                ]
+            "min_effect": (
+                _metric_threshold(metric)
             ),
-            "n_complete": (
-                preparation_metadata[
-                    "n_complete"
-                ]
-            ),
-
-            "true_raw_effect": (
-                generation_metadata[
-                    "true_raw_effect"
-                ]
-            ),
-            "true_dz": (
-                generation_metadata[
-                    "true_dz"
-                ]
-            ),
-            "true_sd": (
-                generation_metadata[
-                    "true_sd"
-                ]
-            ),
-
-            "point_estimate": (
-                validation[
-                    "point_estimate"
-                ]
-            ),
-            "point_error": point_error,
-            "squared_error": squared_error,
-
-            "ci_low": (
-                validation[
-                    "ci_low"
-                ]
-            ),
-            "ci_high": (
-                validation[
-                    "ci_high"
-                ]
-            ),
-
-            "ci_width": (
-                (
-                    validation[
-                        "ci_high"
-                    ]
-                    - validation[
-                        "ci_low"
-                    ]
-                )
-                if (
-                    validation[
-                        "ci_low"
-                    ]
-                    is not None
-                    and validation[
-                        "ci_high"
-                    ]
-                    is not None
-                )
-                else None
-            ),
-
-            "ci_available": (
-                validation[
-                    "ci_available"
-                ]
-            ),
-
-            "bootstrap_valid": (
-                validation[
-                    "bootstrap_valid"
-                ]
-            ),
-            "bootstrap_requested": (
-                validation[
-                    "bootstrap_requested"
-                ]
-            ),
-            "bootstrap_valid_rate": (
-                validation[
-                    "bootstrap_valid_rate"
-                ]
-            ),
-            "bootstrap_available": (
-                validation[
-                    "bootstrap_available"
-                ]
-            ),
-            "bootstrap_error_status": (
-                validation[
-                    "bootstrap_error_status"
-                ]
-            ),
-
-            "validation_valid": (
-                validation[
-                    "validation_valid"
-                ]
-            ),
-
-            "coverage": coverage,
-
-            "threshold": (
-                threshold_for_metric(
-                    metric
-                )
-            ),
-
-            "direction": (
+            "expected_direction": (
                 EXPECTED_DIRECTION
             ),
-
-            "reason": (
-                validation[
-                    "reason"
-                ]
+            "n_bootstrap_requested_audit": (
+                int(n_bootstrap)
             ),
-
-            "exception": (
-                validation[
-                    "exception"
-                ]
+            "bootstrap_seed": int(
+                bootstrap_seed
             ),
-            "exception_type": (
-                validation[
-                    "exception_type"
-                ]
+            "status": "error",
+            "error_type": None,
+            "error_message": None,
+            "point_estimate": float("nan"),
+            "ci_low": float("nan"),
+            "ci_high": float("nan"),
+            "ci_available": False,
+            "ci_width": float("nan"),
+            "n_bootstrap_requested_v13": (
+                float("nan")
+            ),
+            "n_bootstrap_valid": (
+                float("nan")
+            ),
+            "bootstrap_valid_rate": (
+                float("nan")
+            ),
+            "validated": None,
+            "coverage": (
+                False
+                if estimand_defined
+                else None
+            ),
+            "point_error": float("nan"),
+            "squared_error": float("nan"),
+            "n_complete_participants": (
+                float("nan")
             ),
         }
 
-        results.append(row)
+        try:
+            result = run_v13_validation(
+                df=df,
+                metric=metric,
+                bootstrap_seed=(
+                    bootstrap_seed
+                ),
+                n_bootstrap=n_bootstrap,
+            )
 
-    return results
+            validate_result_schema(
+                result
+            )
+
+            point_estimate = _safe_float(
+                result["effect_value"]
+            )
+
+            ci_low = _safe_float(
+                result["ci_low"]
+            )
+
+            ci_high = _safe_float(
+                result["ci_high"]
+            )
+
+            ci_available = bool(
+                result["ci_available"]
+            )
+
+            if (
+                ci_available
+                and math.isfinite(ci_low)
+                and math.isfinite(ci_high)
+            ):
+                ci_width = (
+                    ci_high - ci_low
+                )
+            else:
+                ci_width = float("nan")
+
+            if (
+                estimand_defined
+                and math.isfinite(
+                    point_estimate
+                )
+            ):
+                point_error = (
+                    point_estimate
+                    - true_effect
+                )
+
+                squared_error = (
+                    point_error**2
+                )
+
+            else:
+                point_error = float(
+                    "nan"
+                )
+
+                squared_error = float(
+                    "nan"
+                )
+
+            if estimand_defined:
+                coverage = bool(
+                    ci_available
+                    and math.isfinite(
+                        ci_low
+                    )
+                    and math.isfinite(
+                        ci_high
+                    )
+                    and (
+                        ci_low
+                        <= true_effect
+                        <= ci_high
+                    )
+                )
+            else:
+                coverage = None
+
+            row.update({
+                "status": "ok",
+                "point_estimate": (
+                    point_estimate
+                ),
+                "ci_low": ci_low,
+                "ci_high": ci_high,
+                "ci_available": (
+                    ci_available
+                ),
+                "ci_width": ci_width,
+                "n_bootstrap_requested_v13": (
+                    _safe_float(
+                        result[
+                            "n_bootstrap_requested"
+                        ]
+                    )
+                ),
+                "n_bootstrap_valid": (
+                    _safe_float(
+                        result[
+                            "n_bootstrap_valid"
+                        ]
+                    )
+                ),
+                "bootstrap_valid_rate": (
+                    _safe_float(
+                        result[
+                            "bootstrap_valid_rate"
+                        ]
+                    )
+                ),
+                "validated": _safe_bool(
+                    result["valide"]
+                ),
+                "coverage": coverage,
+                "point_error": (
+                    point_error
+                ),
+                "squared_error": (
+                    squared_error
+                ),
+                "n_complete_participants": (
+                    _safe_float(
+                        result.get(
+                            "n_complete_participants",
+                            result.get(
+                                "n",
+                                np.nan,
+                            ),
+                        )
+                    )
+                ),
+            })
+
+        except Exception as exc:
+            row.update({
+                "status": "error",
+                "error_type": (
+                    type(exc).__name__
+                ),
+                "error_message": (
+                    str(exc)
+                ),
+            })
+
+        rows.append(row)
+
+    return rows
 
 
-# ======================================================================
-# RÉSUMÉ DES SIMULATIONS
-# ======================================================================
+# ============================================================
+# SCÉNARIOS
+# ============================================================
+
+def iter_scenarios() -> Iterable[
+    Tuple[int, str, int, float, float]
+]:
+    """
+    Retourne :
+
+        scenario_index,
+        family,
+        n,
+        target_dz,
+        missingness
+    """
+
+    scenario_index = 0
+
+    for family in FAMILIES:
+        for n in SAMPLE_SIZES:
+            for target_dz in TARGET_DZ:
+                for missingness in (
+                    MISSINGNESS_LEVELS
+                ):
+                    yield (
+                        scenario_index,
+                        family,
+                        n,
+                        target_dz,
+                        missingness,
+                    )
+
+                    scenario_index += 1
+
+
+def count_scenarios() -> int:
+    return (
+        len(FAMILIES)
+        * len(SAMPLE_SIZES)
+        * len(TARGET_DZ)
+        * len(MISSINGNESS_LEVELS)
+    )
+
+
+# ============================================================
+# ESTIMATION DE LA CHARGE
+# ============================================================
+
+def estimate_workload(
+    n_simulations: int,
+    n_bootstrap: int,
+    stability: bool,
+    n_stability_datasets: int,
+    n_stability_bootstrap_seeds: int,
+) -> Dict[str, int]:
+    scenarios = count_scenarios()
+
+    main_validation_calls = (
+        scenarios
+        * n_simulations
+        * len(EFFECT_METRICS)
+    )
+
+    main_bootstrap_resamples = (
+        main_validation_calls
+        * n_bootstrap
+    )
+
+    if stability:
+        stability_validation_calls = (
+            scenarios
+            * n_stability_datasets
+            * n_stability_bootstrap_seeds
+            * len(EFFECT_METRICS)
+        )
+
+        stability_bootstrap_resamples = (
+            stability_validation_calls
+            * n_bootstrap
+        )
+    else:
+        stability_validation_calls = 0
+        stability_bootstrap_resamples = 0
+
+    return {
+        "scenarios": scenarios,
+        "main_validation_calls": (
+            main_validation_calls
+        ),
+        "main_bootstrap_resamples": (
+            main_bootstrap_resamples
+        ),
+        "stability_validation_calls": (
+            stability_validation_calls
+        ),
+        "stability_bootstrap_resamples": (
+            stability_bootstrap_resamples
+        ),
+        "total_validation_calls": (
+            main_validation_calls
+            + stability_validation_calls
+        ),
+        "total_bootstrap_resamples": (
+            main_bootstrap_resamples
+            + stability_bootstrap_resamples
+        ),
+    }
+
+
+def print_workload(
+    workload: Dict[str, int],
+) -> None:
+    print()
+    print("=" * 72)
+    print("CHARGE ESTIMÉE")
+    print("=" * 72)
+
+    print(
+        f"Scénarios : "
+        f"{workload['scenarios']:,}"
+    )
+
+    print(
+        "Appels V13.1 — Monte Carlo : "
+        f"{workload['main_validation_calls']:,}"
+    )
+
+    print(
+        "Réplications bootstrap — Monte Carlo : "
+        f"{workload['main_bootstrap_resamples']:,}"
+    )
+
+    print(
+        "Appels V13.1 — stabilité : "
+        f"{workload['stability_validation_calls']:,}"
+    )
+
+    print(
+        "Réplications bootstrap — stabilité : "
+        f"{workload['stability_bootstrap_resamples']:,}"
+    )
+
+    print(
+        "Appels V13.1 — total : "
+        f"{workload['total_validation_calls']:,}"
+    )
+
+    print(
+        "Réplications bootstrap — total : "
+        f"{workload['total_bootstrap_resamples']:,}"
+    )
+
+    print("=" * 72)
+
+
+# ============================================================
+# RÉSUMÉ MONTE CARLO
+# ============================================================
 
 def summarize_details(
     details: pd.DataFrame,
 ) -> pd.DataFrame:
     """
-    Produit un résumé par :
+    Résume chaque cellule expérimentale.
 
-        famille × n × target_dz × missing_rate × métrique
+    La couverture est calculée de deux façons :
 
-    Les cas où le paramètre vrai est indéfini sont exclus du calcul
-    de couverture.
+        coverage_unconditional :
+            nombre d'IC couvrants / nombre d'estimands définis.
+
+            Un IC indisponible compte donc comme non couvrant.
+
+        coverage_conditional :
+            nombre d'IC couvrants / nombre d'IC disponibles.
+
+            Cette métrique répond à une autre question :
+            la couverture conditionnellement à la disponibilité
+            de l'IC.
+
+    Les deux sont conservées pour éviter de masquer les IC
+    indisponibles.
     """
 
-    group_columns = [
+    group_cols = [
         "family",
-        "n_target",
+        "n",
         "target_dz",
-        "missing_rate",
+        "missingness",
         "metric",
     ]
 
     rows: List[Dict[str, Any]] = []
 
     for keys, group in details.groupby(
-        group_columns,
+        group_cols,
         dropna=False,
     ):
-        (
-            family,
-            n_target,
-            target_dz,
-            missing_rate,
-            metric,
-        ) = keys
+        family, n, target_dz, missingness, metric = (
+            keys
+        )
+
+        estimand_defined = (
+            group["estimand_defined"]
+            == True
+        )
 
         n_total = len(group)
 
-        true_defined = (
-            group["true_raw_effect"]
-            .notna()
-            if metric == "raw_mean_difference"
-            else group["true_dz"].notna()
+        n_defined = int(
+            estimand_defined.sum()
         )
 
-        defined_group = group[
-            true_defined
-        ].copy()
-
-        n_defined = len(
-            defined_group
+        status_ok = (
+            group["status"]
+            == "ok"
         )
 
-        coverage_defined = (
-            defined_group[
-                "coverage"
-            ].dropna()
+        n_ok = int(
+            status_ok.sum()
         )
 
-        n_covered = int(
-            (coverage_defined == True).sum()
+        n_errors = (
+            n_total - n_ok
         )
-
-        n_not_covered = int(
-            (coverage_defined == False).sum()
-        )
-
-        n_coverage_indeterminable = (
-            n_defined
-            - n_covered
-            - n_not_covered
-        )
-
-        if n_defined > 0:
-            coverage_rate = (
-                n_covered
-                / n_defined
-            )
-        else:
-            coverage_rate = None
-
-        point_available = (
-            defined_group[
-                "point_estimate"
-            ].notna()
-        )
-
-        n_point_estimate = int(
-            point_available.sum()
-        )
-
-        if n_point_estimate > 0:
-            errors = (
-                defined_group.loc[
-                    point_available,
-                    "point_error"
-                ]
-            )
-
-            squared_errors = (
-                defined_group.loc[
-                    point_available,
-                    "squared_error"
-                ]
-            )
-
-            bias = float(
-                errors.mean()
-            )
-
-            rmse = float(
-                math.sqrt(
-                    squared_errors.mean()
-                )
-            )
-        else:
-            bias = None
-            rmse = None
 
         ci_available = (
-            defined_group[
-                "ci_available"
-            ]
-            .fillna(False)
+            status_ok
+            & group["ci_available"].fillna(
+                False
+            )
         )
 
         n_ci_available = int(
             ci_available.sum()
         )
 
-        ci_available_rate = (
-            n_ci_available
-            / n_defined
-            if n_defined > 0
-            else None
-        )
+        coverage_series = group.loc[
+            estimand_defined,
+            "coverage",
+        ]
 
-        bootstrap_available = (
-            defined_group[
-                "bootstrap_available"
-            ]
-        )
-
-        n_bootstrap_available = int(
-            (
-                bootstrap_available
-                == True
+        coverage_unconditional_n = int(
+            coverage_series.fillna(
+                False
             ).sum()
         )
 
-        bootstrap_available_rate = (
-            n_bootstrap_available
-            / n_defined
-            if n_defined > 0
-            else None
+        coverage_unconditional_den = (
+            n_defined
         )
 
-        bootstrap_indeterminable = (
-            defined_group[
-                "bootstrap_error_status"
-            ]
-            == "indeterminable"
+        coverage_unconditional = (
+            coverage_unconditional_n
+            / coverage_unconditional_den
+            if coverage_unconditional_den
+            else float("nan")
         )
 
-        n_bootstrap_indeterminable = int(
-            bootstrap_indeterminable.sum()
-        )
-
-        bootstrap_rates = (
-            pd.to_numeric(
-                defined_group[
-                    "bootstrap_valid_rate"
-                ],
-                errors="coerce",
-            )
-            .dropna()
-        )
-
-        mean_bootstrap_valid_rate = (
-            float(
-                bootstrap_rates.mean()
-            )
-            if len(
-                bootstrap_rates
-            )
-            else None
-        )
-
-        ci_widths = (
-            pd.to_numeric(
-                defined_group[
-                    "ci_width"
-                ],
-                errors="coerce",
-            )
-            .dropna()
-        )
-
-        mean_ci_width = (
-            float(
-                ci_widths.mean()
-            )
-            if len(
-                ci_widths
-            )
-            else None
-        )
-
-        median_ci_width = (
-            float(
-                ci_widths.median()
-            )
-            if len(
-                ci_widths
-            )
-            else None
-        )
-
-        validation_errors = (
-            defined_group[
-                "exception"
-            ]
-            .notna()
-        )
-
-        n_validation_errors = int(
-            validation_errors.sum()
-        )
-
-        validation_valid_values = (
-            defined_group[
-                "validation_valid"
+        conditional_coverage = (
+            group.loc[
+                estimand_defined
+                & ci_available,
+                "coverage",
             ]
             .dropna()
         )
 
-        n_validation_valid_true = int(
-            (
-                validation_valid_values
-                == True
-            ).sum()
+        coverage_conditional_n = int(
+            conditional_coverage.sum()
         )
 
-        n_validation_valid_false = int(
-            (
-                validation_valid_values
-                == False
-            ).sum()
+        coverage_conditional_den = (
+            len(
+                conditional_coverage
+            )
         )
 
-        row = {
+        coverage_conditional = (
+            coverage_conditional_n
+            / coverage_conditional_den
+            if coverage_conditional_den
+            else float("nan")
+        )
+
+        point = group.loc[
+            estimand_defined
+            & status_ok,
+            "point_estimate",
+        ].dropna()
+
+        errors = group.loc[
+            estimand_defined
+            & status_ok,
+            "point_error",
+        ].dropna()
+
+        squared_errors = group.loc[
+            estimand_defined
+            & status_ok,
+            "squared_error",
+        ].dropna()
+
+        ci_widths = group.loc[
+            ci_available,
+            "ci_width",
+        ].dropna()
+
+        bootstrap_rates = group.loc[
+            status_ok,
+            "bootstrap_valid_rate",
+        ].dropna()
+
+        validated = group.loc[
+            status_ok,
+            "validated",
+        ].dropna()
+
+        rows.append({
             "family": family,
-            "n_target": int(n_target),
-            "target_dz": float(target_dz),
-            "missing_rate": float(
-                missing_rate
+            "n": int(n),
+            "target_dz": float(
+                target_dz
+            ),
+            "missingness": float(
+                missingness
             ),
             "metric": metric,
-
             "n_total": n_total,
-            "n_defined": n_defined,
-
-            "n_covered": n_covered,
-            "n_not_covered": (
-                n_not_covered
+            "n_estimand_defined": (
+                n_defined
             ),
-            "n_coverage_indeterminable": (
-                n_coverage_indeterminable
+            "n_status_ok": n_ok,
+            "n_errors": n_errors,
+            "error_rate": (
+                n_errors / n_total
+                if n_total
+                else float("nan")
             ),
-            "coverage_rate": (
-                coverage_rate
-            ),
-
-            "n_point_estimate": (
-                n_point_estimate
+            "n_point_estimate_available": (
+                len(point)
             ),
             "point_estimate_rate": (
-                (
-                    n_point_estimate
-                    / n_defined
-                )
-                if n_defined > 0
-                else None
+                len(point) / n_defined
+                if n_defined
+                else float("nan")
             ),
-
-            "bias": bias,
-            "rmse": rmse,
-
             "n_ci_available": (
                 n_ci_available
             ),
-            "ci_available_rate": (
-                ci_available_rate
+            "ci_availability_rate": (
+                n_ci_available
+                / n_defined
+                if n_defined
+                else float("nan")
             ),
-
+            "coverage_unconditional": (
+                coverage_unconditional
+            ),
+            "coverage_unconditional_n": (
+                coverage_unconditional_n
+            ),
+            "coverage_unconditional_den": (
+                coverage_unconditional_den
+            ),
+            "coverage_conditional": (
+                coverage_conditional
+            ),
+            "coverage_conditional_n": (
+                coverage_conditional_n
+            ),
+            "coverage_conditional_den": (
+                coverage_conditional_den
+            ),
+            "mean_point_estimate": (
+                point.mean()
+                if len(point)
+                else float("nan")
+            ),
+            "bias": (
+                errors.mean()
+                if len(errors)
+                else float("nan")
+            ),
+            "rmse": (
+                math.sqrt(
+                    squared_errors.mean()
+                )
+                if len(squared_errors)
+                else float("nan")
+            ),
             "mean_ci_width": (
-                mean_ci_width
+                ci_widths.mean()
+                if len(ci_widths)
+                else float("nan")
             ),
             "median_ci_width": (
-                median_ci_width
+                ci_widths.median()
+                if len(ci_widths)
+                else float("nan")
             ),
-
-            "n_bootstrap_available": (
-                n_bootstrap_available
-            ),
-            "bootstrap_available_rate": (
-                bootstrap_available_rate
-            ),
-
-            "n_bootstrap_indeterminable": (
-                n_bootstrap_indeterminable
-            ),
-
             "mean_bootstrap_valid_rate": (
-                mean_bootstrap_valid_rate
+                bootstrap_rates.mean()
+                if len(
+                    bootstrap_rates
+                )
+                else float("nan")
             ),
-
-            "n_validation_errors": (
-                n_validation_errors
+            "validation_rate": (
+                validated.mean()
+                if len(validated)
+                else float("nan")
             ),
+        })
 
-            "n_validation_valid_true": (
-                n_validation_valid_true
-            ),
-            "n_validation_valid_false": (
-                n_validation_valid_false
-            ),
-        }
-
-        rows.append(row)
-
-    return pd.DataFrame(rows)
+    return pd.DataFrame(
+        rows
+    ).sort_values(
+        group_cols
+    ).reset_index(
+        drop=True
+    )
 
 
-# ======================================================================
+# ============================================================
 # AUDIT DE STABILITÉ
-# ======================================================================
+# ============================================================
 
 def run_stability_audit(
-    *,
-    seed: int,
-    n_datasets: int,
-    n_seeds: int,
+    base_seed: int,
     n_bootstrap: int,
+    n_datasets: int,
+    n_bootstrap_seeds: int,
 ) -> Tuple[
     pd.DataFrame,
     pd.DataFrame,
     pd.DataFrame,
 ]:
     """
-    Audit de stabilité :
+    Audit de stabilité.
 
-    - jeux de données FIXES ;
-    - seuls les seeds bootstrap changent ;
-    - plusieurs métriques ;
-    - plusieurs scénarios.
+    Pour chaque scénario :
 
-    Objectif :
-    mesurer la variabilité de l'IC et de la décision lorsque
-    le dataset reste identique.
+        - plusieurs jeux de données fixes ;
+        - plusieurs seeds bootstrap sur chaque jeu fixe.
+
+    Le jeu de données ne change donc pas lorsque le seed bootstrap
+    change.
+
+    Cette structure permet de distinguer :
+
+        variation entre jeux de données
+        de
+        variation induite par le bootstrap.
+
+    Le point estimateur doit être identique pour tous les seeds
+    bootstrap sur un même jeu de données.
     """
 
-    details_rows: List[Dict[str, Any]] = []
+    detail_rows: List[Dict[str, Any]] = []
 
-    dataset_summary_rows: List[
-        Dict[str, Any]
-    ] = []
+    dataset_summary_rows: List[Dict[str, Any]] = []
 
-    stability_summary_rows: List[
-        Dict[str, Any]
-    ] = []
+    global_counter = 0
 
-    scenario_index = 0
+    for (
+        scenario_index,
+        family,
+        n,
+        target_dz,
+        missingness,
+    ) in iter_scenarios():
 
-    for family in FAMILIES:
-        for n in N_VALUES:
-            for target_dz in TARGET_DZ_VALUES:
-                for missing_rate in MISSING_RATES:
+        for dataset_index in range(
+            n_datasets
+        ):
+            dataset_seed = (
+                _safe_relative_seed(
+                    base_seed,
+                    7000,
+                    scenario_index,
+                    dataset_index,
+                )
+            )
 
-                    scenario_index += 1
+            data_rng = np.random.default_rng(
+                dataset_seed
+            )
 
-                    scenario_seed = (
-                        seed
-                        + 10_000_000
-                        + scenario_index * 10_000
+            differences, true_raw_effect, true_dz = (
+                generate_differences(
+                    family=family,
+                    n=n,
+                    target_dz=target_dz,
+                    rng=data_rng,
+                )
+            )
+
+            missing_seed = (
+                _safe_relative_seed(
+                    base_seed,
+                    8000,
+                    scenario_index,
+                    dataset_index,
+                )
+            )
+
+            missing_rng = (
+                np.random.default_rng(
+                    missing_seed
+                )
+            )
+
+            df = build_paired_dataframe(
+                differences=differences,
+                missingness=missingness,
+                rng=missing_rng,
+            )
+
+            for metric_index, metric in enumerate(
+                EFFECT_METRICS
+            ):
+                true_effect = (
+                    true_raw_effect
+                    if metric
+                    == "raw_mean_difference"
+                    else (
+                        float(true_dz)
+                        if true_dz
+                        is not None
+                        else float("nan")
+                    )
+                )
+
+                estimand_defined = (
+                    math.isfinite(
+                        true_effect
+                    )
+                )
+
+                point_values = []
+
+                ci_low_values = []
+
+                ci_high_values = []
+
+                ci_width_values = []
+
+                coverage_values = []
+
+                availability_values = []
+
+                bootstrap_rate_values = []
+
+                validation_values = []
+
+                error_count = 0
+
+                for bootstrap_index in range(
+                    n_bootstrap_seeds
+                ):
+                    bootstrap_seed = (
+                        _safe_relative_seed(
+                            base_seed,
+                            9000,
+                            scenario_index,
+                            dataset_index,
+                            metric_index,
+                            bootstrap_index,
+                        )
                     )
 
-                    dataset_rng = (
-                        np.random.default_rng(
-                            scenario_seed
-                        )
-                    )
-
-                    for dataset_index in range(
-                        n_datasets
-                    ):
-                        dataset_seed = int(
-                            dataset_rng.integers(
-                                0,
-                                2**63 - 1,
+                    try:
+                        result = (
+                            run_v13_validation(
+                                df=df,
+                                metric=metric,
+                                bootstrap_seed=(
+                                    bootstrap_seed
+                                ),
+                                n_bootstrap=(
+                                    n_bootstrap
+                                ),
                             )
                         )
 
-                        differences, generation_metadata = (
-                            generate_differences(
-                                dataset_rng,
-                                n=n,
-                                family=family,
-                                target_dz=target_dz,
-                            )
+                        validate_result_schema(
+                            result
                         )
 
-                        df = (
-                            build_paired_dataframe(
-                                differences,
-                                missing_rate,
-                                dataset_rng,
-                            )
-                        )
-
-                        for metric in METRICS:
-
-                            true_effect = (
-                                true_effect_for_metric(
-                                    metric,
-                                    generation_metadata,
-                                )
-                            )
-
-                            dataset_results: List[
-                                Dict[str, Any]
-                            ] = []
-
-                            for seed_index in range(
-                                n_seeds
-                            ):
-
-                                bootstrap_seed = int(
-                                    seed
-                                    + 100_000_000
-                                    + scenario_index
-                                    * 1_000_000
-                                    + dataset_index
-                                    * 10_000
-                                    + seed_index
-                                )
-
-                                result = (
-                                    call_v13_validation(
-                                        df=df,
-                                        metric=metric,
-                                        bootstrap_seed=(
-                                            bootstrap_seed
-                                        ),
-                                        n_bootstrap=(
-                                            n_bootstrap
-                                        ),
-                                    )
-                                )
-
-                                coverage = (
-                                    coverage_status(
-                                        true_effect=(
-                                            true_effect
-                                        ),
-                                        ci_low=(
-                                            result[
-                                                "ci_low"
-                                            ]
-                                        ),
-                                        ci_high=(
-                                            result[
-                                                "ci_high"
-                                            ]
-                                        ),
-                                    )
-                                )
-
-                                row = {
-                                    "family": family,
-                                    "n_target": n,
-                                    "target_dz": (
-                                        target_dz
-                                    ),
-                                    "missing_rate": (
-                                        missing_rate
-                                    ),
-                                    "metric": metric,
-
-                                    "dataset_index": (
-                                        dataset_index
-                                    ),
-                                    "dataset_seed": (
-                                        dataset_seed
-                                    ),
-                                    "bootstrap_seed": (
-                                        bootstrap_seed
-                                    ),
-
-                                    "n_generated": (
-                                        n
-                                    ),
-                                    "true_effect": (
-                                        true_effect
-                                    ),
-
-                                    "point_estimate": (
-                                        result[
-                                            "point_estimate"
-                                        ]
-                                    ),
-                                    "ci_low": (
-                                        result[
-                                            "ci_low"
-                                        ]
-                                    ),
-                                    "ci_high": (
-                                        result[
-                                            "ci_high"
-                                        ]
-                                    ),
-                                    "ci_width": (
-                                        (
-                                            result[
-                                                "ci_high"
-                                            ]
-                                            - result[
-                                                "ci_low"
-                                            ]
-                                        )
-                                        if (
-                                            result[
-                                                "ci_low"
-                                            ]
-                                            is not None
-                                            and result[
-                                                "ci_high"
-                                            ]
-                                            is not None
-                                        )
-                                        else None
-                                    ),
-
-                                    "ci_available": (
-                                        result[
-                                            "ci_available"
-                                        ]
-                                    ),
-
-                                    "bootstrap_valid": (
-                                        result[
-                                            "bootstrap_valid"
-                                        ]
-                                    ),
-                                    "bootstrap_valid_rate": (
-                                        result[
-                                            "bootstrap_valid_rate"
-                                        ]
-                                    ),
-                                    "bootstrap_available": (
-                                        result[
-                                            "bootstrap_available"
-                                        ]
-                                    ),
-
-                                    "validation_valid": (
-                                        result[
-                                            "validation_valid"
-                                        ]
-                                    ),
-
-                                    "coverage": (
-                                        coverage
-                                    ),
-
-                                    "exception": (
-                                        result[
-                                            "exception"
-                                        ]
-                                    ),
-                                    "exception_type": (
-                                        result[
-                                            "exception_type"
-                                        ]
-                                    ),
-                                }
-
-                                details_rows.append(
-                                    row
-                                )
-
-                                dataset_results.append(
-                                    row
-                                )
-
-                            dataset_group = pd.DataFrame(
-                                dataset_results
-                            )
-
-                            ci_lows = pd.to_numeric(
-                                dataset_group[
-                                    "ci_low"
-                                ],
-                                errors="coerce",
-                            ).dropna()
-
-                            ci_highs = pd.to_numeric(
-                                dataset_group[
-                                    "ci_high"
-                                ],
-                                errors="coerce",
-                            ).dropna()
-
-                            ci_widths = pd.to_numeric(
-                                dataset_group[
-                                    "ci_width"
-                                ],
-                                errors="coerce",
-                            ).dropna()
-
-                            point_estimates = pd.to_numeric(
-                                dataset_group[
-                                    "point_estimate"
-                                ],
-                                errors="coerce",
-                            ).dropna()
-
-                            coverage_values = (
-                                dataset_group[
-                                    "coverage"
+                        point_estimate = (
+                            _safe_float(
+                                result[
+                                    "effect_value"
                                 ]
-                                .dropna()
+                            )
+                        )
+
+                        ci_low = (
+                            _safe_float(
+                                result[
+                                    "ci_low"
+                                ]
+                            )
+                        )
+
+                        ci_high = (
+                            _safe_float(
+                                result[
+                                    "ci_high"
+                                ]
+                            )
+                        )
+
+                        ci_available = bool(
+                            result[
+                                "ci_available"
+                            ]
+                        )
+
+                        if (
+                            ci_available
+                            and math.isfinite(
+                                ci_low
+                            )
+                            and math.isfinite(
+                                ci_high
+                            )
+                        ):
+                            ci_width = (
+                                ci_high
+                                - ci_low
+                            )
+                        else:
+                            ci_width = (
+                                float("nan")
                             )
 
-                            ci_available_rate = (
+                        if (
+                            estimand_defined
+                            and ci_available
+                            and math.isfinite(
+                                ci_low
+                            )
+                            and math.isfinite(
+                                ci_high
+                            )
+                        ):
+                            coverage = bool(
+                                ci_low
+                                <= true_effect
+                                <= ci_high
+                            )
+                        else:
+                            coverage = (
+                                False
+                                if estimand_defined
+                                else None
+                            )
+
+                        point_values.append(
+                            point_estimate
+                        )
+
+                        ci_low_values.append(
+                            ci_low
+                        )
+
+                        ci_high_values.append(
+                            ci_high
+                        )
+
+                        ci_width_values.append(
+                            ci_width
+                        )
+
+                        coverage_values.append(
+                            coverage
+                        )
+
+                        availability_values.append(
+                            ci_available
+                        )
+
+                        bootstrap_rate_values.append(
+                            _safe_float(
+                                result[
+                                    "bootstrap_valid_rate"
+                                ]
+                            )
+                        )
+
+                        validation_values.append(
+                            _safe_bool(
+                                result[
+                                    "valide"
+                                ]
+                            )
+                        )
+
+                        detail_rows.append({
+                            "scenario_index": (
+                                scenario_index
+                            ),
+                            "family": family,
+                            "n": int(n),
+                            "target_dz": (
                                 float(
-                                    dataset_group[
-                                        "ci_available"
+                                    target_dz
+                                )
+                            ),
+                            "missingness": (
+                                float(
+                                    missingness
+                                )
+                            ),
+                            "dataset_index": (
+                                dataset_index
+                            ),
+                            "dataset_seed": (
+                                dataset_seed
+                            ),
+                            "metric": metric,
+                            "bootstrap_index": (
+                                bootstrap_index
+                            ),
+                            "bootstrap_seed": (
+                                bootstrap_seed
+                            ),
+                            "true_effect": (
+                                true_effect
+                            ),
+                            "estimand_defined": (
+                                estimand_defined
+                            ),
+                            "status": "ok",
+                            "point_estimate": (
+                                point_estimate
+                            ),
+                            "ci_low": (
+                                ci_low
+                            ),
+                            "ci_high": (
+                                ci_high
+                            ),
+                            "ci_width": (
+                                ci_width
+                            ),
+                            "ci_available": (
+                                ci_available
+                            ),
+                            "coverage": (
+                                coverage
+                            ),
+                            "bootstrap_valid_rate": (
+                                _safe_float(
+                                    result[
+                                        "bootstrap_valid_rate"
                                     ]
-                                    .fillna(False)
-                                    .mean()
                                 )
-                                if len(
-                                    dataset_group
-                                )
-                                else float("nan")
-                            )
-
-                            bootstrap_available_rate = (
-                                float(
-                                    dataset_group[
-                                        "bootstrap_available"
+                            ),
+                            "validated": (
+                                _safe_bool(
+                                    result[
+                                        "valide"
                                     ]
-                                    .dropna()
-                                    .mean()
                                 )
-                                if dataset_group[
-                                    "bootstrap_available"
-                                ].notna().any()
-                                else float("nan")
-                            )
+                            ),
+                            "error_type": None,
+                            "error_message": None,
+                        })
 
-                            validation_error_rate = (
+                    except Exception as exc:
+                        error_count += 1
+
+                        point_values.append(
+                            float("nan")
+                        )
+
+                        ci_low_values.append(
+                            float("nan")
+                        )
+
+                        ci_high_values.append(
+                            float("nan")
+                        )
+
+                        ci_width_values.append(
+                            float("nan")
+                        )
+
+                        availability_values.append(
+                            False
+                        )
+
+                        bootstrap_rate_values.append(
+                            float("nan")
+                        )
+
+                        validation_values.append(
+                            None
+                        )
+
+                        coverage_values.append(
+                            (
+                                False
+                                if estimand_defined
+                                else None
+                            )
+                        )
+
+                        detail_rows.append({
+                            "scenario_index": (
+                                scenario_index
+                            ),
+                            "family": family,
+                            "n": int(n),
+                            "target_dz": (
                                 float(
-                                    dataset_group[
-                                        "exception"
-                                    ]
-                                    .notna()
-                                    .mean()
+                                    target_dz
                                 )
-                                if len(
-                                    dataset_group
-                                )
-                                else float("nan")
-                            )
-
-                            if (
-                                len(ci_lows)
-                                >= 2
-                            ):
-                                ci_low_sd = float(
-                                    ci_lows.std(
-                                        ddof=1
-                                    )
-                                )
-                            else:
-                                ci_low_sd = float(
-                                    "nan"
-                                )
-
-                            if (
-                                len(ci_highs)
-                                >= 2
-                            ):
-                                ci_high_sd = float(
-                                    ci_highs.std(
-                                        ddof=1
-                                    )
-                                )
-                            else:
-                                ci_high_sd = float(
-                                    "nan"
-                                )
-
-                            if (
-                                len(ci_widths)
-                                >= 2
-                            ):
-                                ci_width_sd = float(
-                                    ci_widths.std(
-                                        ddof=1
-                                    )
-                                )
-                            else:
-                                ci_width_sd = float(
-                                    "nan"
-                                )
-
-                            coverage_rate = (
+                            ),
+                            "missingness": (
                                 float(
-                                    (
-                                        coverage_values
-                                        == True
-                                    ).mean()
+                                    missingness
                                 )
-                                if len(
-                                    coverage_values
-                                )
-                                else float("nan")
+                            ),
+                            "dataset_index": (
+                                dataset_index
+                            ),
+                            "dataset_seed": (
+                                dataset_seed
+                            ),
+                            "metric": metric,
+                            "bootstrap_index": (
+                                bootstrap_index
+                            ),
+                            "bootstrap_seed": (
+                                bootstrap_seed
+                            ),
+                            "true_effect": (
+                                true_effect
+                            ),
+                            "estimand_defined": (
+                                estimand_defined
+                            ),
+                            "status": "error",
+                            "point_estimate": (
+                                float("nan")
+                            ),
+                            "ci_low": (
+                                float("nan")
+                            ),
+                            "ci_high": (
+                                float("nan")
+                            ),
+                            "ci_width": (
+                                float("nan")
+                            ),
+                            "ci_available": (
+                                False
+                            ),
+                            "coverage": (
+                                False
+                                if estimand_defined
+                                else None
+                            ),
+                            "bootstrap_valid_rate": (
+                                float("nan")
+                            ),
+                            "validated": None,
+                            "error_type": (
+                                type(exc).__name__
+                            ),
+                            "error_message": (
+                                str(exc)
+                            ),
+                        })
+
+                point_array = np.asarray(
+                    point_values,
+                    dtype=float,
+                )
+
+                ci_low_array = np.asarray(
+                    ci_low_values,
+                    dtype=float,
+                )
+
+                ci_high_array = np.asarray(
+                    ci_high_values,
+                    dtype=float,
+                )
+
+                ci_width_array = np.asarray(
+                    ci_width_values,
+                    dtype=float,
+                )
+
+                availability_array = (
+                    np.asarray(
+                        availability_values,
+                        dtype=bool,
+                    )
+                )
+
+                bootstrap_rate_array = (
+                    np.asarray(
+                        bootstrap_rate_values,
+                        dtype=float,
+                    )
+                )
+
+                validation_array = [
+                    value
+                    for value
+                    in validation_values
+                    if value is not None
+                ]
+
+                coverage_array = [
+                    value
+                    for value
+                    in coverage_values
+                    if value is not None
+                ]
+
+                dataset_summary_rows.append({
+                    "scenario_index": (
+                        scenario_index
+                    ),
+                    "family": family,
+                    "n": int(n),
+                    "target_dz": (
+                        float(
+                            target_dz
+                        )
+                    ),
+                    "missingness": (
+                        float(
+                            missingness
+                        )
+                    ),
+                    "dataset_index": (
+                        dataset_index
+                    ),
+                    "dataset_seed": (
+                        dataset_seed
+                    ),
+                    "metric": metric,
+                    "n_bootstrap_seeds": (
+                        n_bootstrap_seeds
+                    ),
+                    "n_errors": (
+                        error_count
+                    ),
+                    "error_rate": (
+                        error_count
+                        / n_bootstrap_seeds
+                    ),
+                    "point_estimate_mean": (
+                        np.nanmean(
+                            point_array
+                        )
+                        if np.isfinite(
+                            point_array
+                        ).any()
+                        else float("nan")
+                    ),
+                    "point_estimate_sd_within_dataset": (
+                        np.nanstd(
+                            point_array,
+                            ddof=1,
+                        )
+                        if np.isfinite(
+                            point_array
+                        ).sum() >= 2
+                        else float("nan")
+                    ),
+                    "point_estimate_min": (
+                        np.nanmin(
+                            point_array
+                        )
+                        if np.isfinite(
+                            point_array
+                        ).any()
+                        else float("nan")
+                    ),
+                    "point_estimate_max": (
+                        np.nanmax(
+                            point_array
+                        )
+                        if np.isfinite(
+                            point_array
+                        ).any()
+                        else float("nan")
+                    ),
+                    "ci_low_sd": (
+                        np.nanstd(
+                            ci_low_array,
+                            ddof=1,
+                        )
+                        if np.isfinite(
+                            ci_low_array
+                        ).sum() >= 2
+                        else float("nan")
+                    ),
+                    "ci_high_sd": (
+                        np.nanstd(
+                            ci_high_array,
+                            ddof=1,
+                        )
+                        if np.isfinite(
+                            ci_high_array
+                        ).sum() >= 2
+                        else float("nan")
+                    ),
+                    "ci_width_mean": (
+                        np.nanmean(
+                            ci_width_array
+                        )
+                        if np.isfinite(
+                            ci_width_array
+                        ).any()
+                        else float("nan")
+                    ),
+                    "ci_width_sd": (
+                        np.nanstd(
+                            ci_width_array,
+                            ddof=1,
+                        )
+                        if np.isfinite(
+                            ci_width_array
+                        ).sum() >= 2
+                        else float("nan")
+                    ),
+                    "ci_availability_rate": (
+                        availability_array.mean()
+                    ),
+                    "bootstrap_valid_rate_mean": (
+                        np.nanmean(
+                            bootstrap_rate_array
+                        )
+                        if np.isfinite(
+                            bootstrap_rate_array
+                        ).any()
+                        else float("nan")
+                    ),
+                    "coverage_unconditional": (
+                        (
+                            sum(
+                                bool(x)
+                                for x
+                                in coverage_array
                             )
-
-                            point_sd = (
-                                float(
-                                    point_estimates.std(
-                                        ddof=1
-                                    )
-                                )
-                                if len(
-                                    point_estimates
-                                ) >= 2
-                                else float("nan")
+                            / len(
+                                coverage_array
                             )
+                        )
+                        if (
+                            estimand_defined
+                            and coverage_array
+                        )
+                        else float("nan")
+                    ),
+                    "validation_rate": (
+                        np.mean(
+                            validation_array
+                        )
+                        if validation_array
+                        else float("nan")
+                    ),
+                })
 
-                            dataset_summary_rows.append(
-                                {
-                                    "family": family,
-                                    "n_target": n,
-                                    "target_dz": (
-                                        target_dz
-                                    ),
-                                    "missing_rate": (
-                                        missing_rate
-                                    ),
-                                    "metric": metric,
+                global_counter += 1
 
-                                    "dataset_index": (
-                                        dataset_index
-                                    ),
-                                    "dataset_seed": (
-                                        dataset_seed
-                                    ),
+                if (
+                    global_counter % 10
+                    == 0
+                ):
+                    print(
+                        "Stabilité : "
+                        f"{global_counter} "
+                        "cellules dataset/métrique "
+                        "traitées...",
+                        flush=True,
+                    )
 
-                                    "n_bootstrap_seeds": (
-                                        n_seeds
-                                    ),
-
-                                    "ci_available_rate": (
-                                        ci_available_rate
-                                    ),
-                                    "bootstrap_available_rate": (
-                                        bootstrap_available_rate
-                                    ),
-
-                                    "coverage_rate": (
-                                        coverage_rate
-                                    ),
-
-                                    "ci_low_mean": (
-                                        float(
-                                            ci_lows.mean()
-                                        )
-                                        if len(
-                                            ci_lows
-                                        )
-                                        else float(
-                                            "nan"
-                                        )
-                                    ),
-                                    "ci_low_sd": (
-                                        ci_low_sd
-                                    ),
-
-                                    "ci_high_mean": (
-                                        float(
-                                            ci_highs.mean()
-                                        )
-                                        if len(
-                                            ci_highs
-                                        )
-                                        else float(
-                                            "nan"
-                                        )
-                                    ),
-                                    "ci_high_sd": (
-                                        ci_high_sd
-                                    ),
-
-                                    "ci_width_mean": (
-                                        float(
-                                            ci_widths.mean()
-                                        )
-                                        if len(
-                                            ci_widths
-                                        )
-                                        else float(
-                                            "nan"
-                                        )
-                                    ),
-                                    "ci_width_sd": (
-                                        ci_width_sd
-                                    ),
-
-                                    "point_estimate_mean": (
-                                        float(
-                                            point_estimates.mean()
-                                        )
-                                        if len(
-                                            point_estimates
-                                        )
-                                        else float(
-                                            "nan"
-                                        )
-                                    ),
-                                    "point_estimate_sd": (
-                                        point_sd
-                                    ),
-
-                                    "validation_error_rate": (
-                                        validation_error_rate
-                                    ),
-                                }
-                            )
-
-    details_df = pd.DataFrame(
-        details_rows
+    details = pd.DataFrame(
+        detail_rows
     )
 
-    dataset_summary_df = pd.DataFrame(
+    dataset_summary = pd.DataFrame(
         dataset_summary_rows
     )
 
-    summary_group_columns = [
+    summary = summarize_stability(
+        dataset_summary
+    )
+
+    return (
+        details,
+        dataset_summary,
+        summary,
+    )
+
+
+def summarize_stability(
+    dataset_summary: pd.DataFrame,
+) -> pd.DataFrame:
+    group_cols = [
         "family",
-        "n_target",
+        "n",
         "target_dz",
-        "missing_rate",
+        "missingness",
         "metric",
     ]
 
-    for keys, group in dataset_summary_df.groupby(
-        summary_group_columns,
+    rows: List[Dict[str, Any]] = []
+
+    for keys, group in dataset_summary.groupby(
+        group_cols,
         dropna=False,
     ):
         (
             family,
-            n_target,
+            n,
             target_dz,
-            missing_rate,
+            missingness,
             metric,
         ) = keys
 
-        def mean_or_nan(
-            column: str,
-        ) -> float:
-            values = pd.to_numeric(
-                group[column],
-                errors="coerce",
-            ).dropna()
+        point_within = group[
+            "point_estimate_sd_within_dataset"
+        ].dropna()
 
-            if len(values) == 0:
-                return float("nan")
+        ci_low_sd = group[
+            "ci_low_sd"
+        ].dropna()
 
-            return float(
-                values.mean()
-            )
+        ci_high_sd = group[
+            "ci_high_sd"
+        ].dropna()
 
-        def sd_or_nan(
-            column: str,
-        ) -> float:
-            values = pd.to_numeric(
-                group[column],
-                errors="coerce",
-            ).dropna()
+        ci_width_sd = group[
+            "ci_width_sd"
+        ].dropna()
 
-            if len(values) < 2:
-                return float("nan")
+        rows.append({
+            "family": family,
+            "n": int(n),
+            "target_dz": float(
+                target_dz
+            ),
+            "missingness": float(
+                missingness
+            ),
+            "metric": metric,
+            "n_fixed_datasets": (
+                len(group)
+            ),
+            "mean_within_dataset_point_sd": (
+                point_within.mean()
+                if len(point_within)
+                else float("nan")
+            ),
+            "max_within_dataset_point_sd": (
+                point_within.max()
+                if len(point_within)
+                else float("nan")
+            ),
+            "mean_ci_low_sd": (
+                ci_low_sd.mean()
+                if len(ci_low_sd)
+                else float("nan")
+            ),
+            "mean_ci_high_sd": (
+                ci_high_sd.mean()
+                if len(ci_high_sd)
+                else float("nan")
+            ),
+            "mean_ci_width_sd": (
+                ci_width_sd.mean()
+                if len(ci_width_sd)
+                else float("nan")
+            ),
+            "mean_ci_availability_rate": (
+                group[
+                    "ci_availability_rate"
+                ].mean()
+            ),
+            "mean_error_rate": (
+                group[
+                    "error_rate"
+                ].mean()
+            ),
+            "mean_bootstrap_valid_rate": (
+                group[
+                    "bootstrap_valid_rate_mean"
+                ].mean()
+            ),
+            "mean_coverage_unconditional": (
+                group[
+                    "coverage_unconditional"
+                ].mean()
+            ),
+        })
 
-            return float(
-                values.std(
-                    ddof=1
-                )
-            )
-
-        def min_or_nan(
-            column: str,
-        ) -> float:
-            values = pd.to_numeric(
-                group[column],
-                errors="coerce",
-            ).dropna()
-
-            if len(values) == 0:
-                return float("nan")
-
-            return float(
-                values.min()
-            )
-
-        def max_or_nan(
-            column: str,
-        ) -> float:
-            values = pd.to_numeric(
-                group[column],
-                errors="coerce",
-            ).dropna()
-
-            if len(values) == 0:
-                return float("nan")
-
-            return float(
-                values.max()
-            )
-
-        stability_summary_rows.append(
-            {
-                "family": family,
-                "n_target": int(
-                    n_target
-                ),
-                "target_dz": float(
-                    target_dz
-                ),
-                "missing_rate": float(
-                    missing_rate
-                ),
-                "metric": metric,
-
-                "n_datasets": len(
-                    group
-                ),
-
-                "mean_ci_available_rate": (
-                    mean_or_nan(
-                        "ci_available_rate"
-                    )
-                ),
-                "min_ci_available_rate": (
-                    min_or_nan(
-                        "ci_available_rate"
-                    )
-                ),
-
-                "mean_bootstrap_available_rate": (
-                    mean_or_nan(
-                        "bootstrap_available_rate"
-                    )
-                ),
-
-                "mean_coverage_rate": (
-                    mean_or_nan(
-                        "coverage_rate"
-                    )
-                ),
-
-                "mean_ci_low_sd": (
-                    mean_or_nan(
-                        "ci_low_sd"
-                    )
-                ),
-                "mean_ci_high_sd": (
-                    mean_or_nan(
-                        "ci_high_sd"
-                    )
-                ),
-                "mean_ci_width_sd": (
-                    mean_or_nan(
-                        "ci_width_sd"
-                    )
-                ),
-
-                "mean_point_estimate_sd": (
-                    mean_or_nan(
-                        "point_estimate_sd"
-                    )
-                ),
-
-                "mean_validation_error_rate": (
-                    mean_or_nan(
-                        "validation_error_rate"
-                    )
-                ),
-
-                "between_dataset_sd_ci_low": (
-                    sd_or_nan(
-                        "ci_low_mean"
-                    )
-                ),
-                "between_dataset_sd_ci_high": (
-                    sd_or_nan(
-                        "ci_high_mean"
-                    )
-                ),
-                "between_dataset_sd_ci_width": (
-                    sd_or_nan(
-                        "ci_width_mean"
-                    )
-                ),
-
-                "min_dataset_coverage_rate": (
-                    min_or_nan(
-                        "coverage_rate"
-                    )
-                ),
-                "max_dataset_coverage_rate": (
-                    max_or_nan(
-                        "coverage_rate"
-                    )
-                ),
-            }
-        )
-
-    stability_summary_df = pd.DataFrame(
-        stability_summary_rows
-    )
-
-    return (
-        details_df,
-        dataset_summary_df,
-        stability_summary_df,
+    return pd.DataFrame(
+        rows
+    ).sort_values(
+        group_cols
+    ).reset_index(
+        drop=True
     )
 
 
-# ======================================================================
+# ============================================================
 # RAPPORT GLOBAL
-# ======================================================================
+# ============================================================
 
 def build_global_report(
     details: pd.DataFrame,
     summary: pd.DataFrame,
-    stability_summary: pd.DataFrame,
-) -> Dict[str, Any]:
-    """
-    Produit les indicateurs globaux de l'audit.
-    """
+    stability_summary: Optional[pd.DataFrame],
+    workload: Dict[str, int],
+    args: argparse.Namespace,
+) -> str:
+    lines: List[str] = []
 
-    report: Dict[str, Any] = {}
-
-    report["n_simulation_rows"] = int(
-        len(details)
+    lines.append(
+        "AUDIT MONTE CARLO — PLASTICITY V13.1"
+    )
+    lines.append(
+        "=" * 72
+    )
+    lines.append(
+        ""
     )
 
-    report["n_summary_rows"] = int(
-        len(summary)
+    lines.append(
+        f"Version protocole : {PROTOCOL_VERSION}"
+    )
+    lines.append(
+        f"Version V13 : {getattr(v13, '__version__', 'NA')}"
+    )
+    lines.append(
+        f"Seed principal : {args.seed}"
+    )
+    lines.append(
+        f"Simulations / scénario : "
+        f"{args.n_simulations}"
+    )
+    lines.append(
+        f"Bootstrap / appel V13.1 : "
+        f"{args.n_bootstrap}"
+    )
+    lines.append(
+        f"Stabilité activée : "
+        f"{args.stability}"
+    )
+    lines.append(
+        ""
     )
 
-    report["n_stability_summary_rows"] = int(
-        len(stability_summary)
+    lines.append(
+        "DIMENSIONS"
+    )
+    lines.append(
+        "-" * 72
+    )
+    lines.append(
+        f"Familles : {', '.join(FAMILIES)}"
+    )
+    lines.append(
+        f"n : {', '.join(map(str, SAMPLE_SIZES))}"
+    )
+    lines.append(
+        "target_dz : "
+        + ", ".join(
+            str(x)
+            for x in TARGET_DZ
+        )
+    )
+    lines.append(
+        "missingness : "
+        + ", ".join(
+            _format_pct(x)
+            for x in MISSINGNESS_LEVELS
+        )
+    )
+    lines.append(
+        "Métriques : "
+        + ", ".join(EFFECT_METRICS)
+    )
+    lines.append(
+        f"Direction : {EXPECTED_DIRECTION}"
+    )
+    lines.append(
+        f"IC : {CI_LEVEL:.0%}"
+    )
+    lines.append(
+        ""
     )
 
-    report["n_exceptions"] = int(
-        details[
-            "exception"
-        ]
-        .notna()
+    lines.append(
+        "SEUILS"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    for metric, threshold in (
+        MIN_EFFECT_BY_METRIC.items()
+    ):
+        lines.append(
+            f"{metric} : {threshold}"
+        )
+
+    lines.append(
+        ""
+    )
+
+    lines.append(
+        "CHARGE"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    for key, label in (
+        (
+            "scenarios",
+            "Scénarios",
+        ),
+        (
+            "main_validation_calls",
+            "Appels V13.1 Monte Carlo",
+        ),
+        (
+            "main_bootstrap_resamples",
+            "Bootstrap Monte Carlo",
+        ),
+        (
+            "stability_validation_calls",
+            "Appels V13.1 stabilité",
+        ),
+        (
+            "stability_bootstrap_resamples",
+            "Bootstrap stabilité",
+        ),
+        (
+            "total_validation_calls",
+            "Appels V13.1 total",
+        ),
+        (
+            "total_bootstrap_resamples",
+            "Bootstrap total",
+        ),
+    ):
+        lines.append(
+            f"{label} : "
+            f"{workload[key]:,}"
+        )
+
+    lines.append(
+        ""
+    )
+
+    lines.append(
+        "RÉSULTATS GLOBAUX"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    n_rows = len(details)
+
+    n_ok = int(
+        (details["status"] == "ok")
         .sum()
     )
 
-    report["n_bootstrap_indeterminable"] = int(
-        (
-            details[
-                "bootstrap_error_status"
-            ]
-            == "indeterminable"
-        ).sum()
+    n_errors = (
+        n_rows - n_ok
     )
 
-    report["n_ci_unavailable"] = int(
+    n_defined = int(
+        details[
+            "estimand_defined"
+        ].sum()
+    )
+
+    n_ci_available = int(
         (
             details[
                 "ci_available"
-            ]
-            != True
+            ].fillna(False)
         ).sum()
     )
 
-    defined = details[
-        (
-            (
-                details["metric"]
-                == "raw_mean_difference"
-            )
-            & details[
-                "true_raw_effect"
-            ].notna()
-        )
-        |
-        (
-            (
-                details["metric"]
-                == "cohen_dz"
-            )
-            & details[
-                "true_dz"
-            ].notna()
-        )
-    ]
-
-    report["n_defined_estimands"] = int(
-        len(defined)
+    coverage_unconditional = (
+        details.loc[
+            details[
+                "estimand_defined"
+            ],
+            "coverage",
+        ]
+        .fillna(False)
+        .mean()
+        if n_defined
+        else float("nan")
     )
 
-    coverage_values = (
-        defined[
-            "coverage"
+    coverage_conditional = (
+        details.loc[
+            details[
+                "estimand_defined"
+            ]
+            & details[
+                "ci_available"
+            ].fillna(False),
+            "coverage",
         ]
         .dropna()
+        .mean()
+        if (
+            details[
+                "estimand_defined"
+            ]
+            & details[
+                "ci_available"
+            ].fillna(False)
+        ).sum()
+        else float("nan")
     )
 
-    report["n_coverage_defined"] = int(
-        len(
-            coverage_values
-        )
+    point_errors = details.loc[
+        details[
+            "estimand_defined"
+        ]
+        & details[
+            "status"
+        ].eq("ok"),
+        "point_error",
+    ].dropna()
+
+    squared_errors = details.loc[
+        details[
+            "estimand_defined"
+        ]
+        & details[
+            "status"
+        ].eq("ok"),
+        "squared_error",
+    ].dropna()
+
+    lines.append(
+        f"Observations audit : {n_rows:,}"
     )
 
-    report["global_coverage"] = (
-        float(
-            (
-                coverage_values
-                == True
-            ).mean()
-        )
-        if len(
-            coverage_values
-        )
-        else None
+    lines.append(
+        f"Résultats V13.1 valides : "
+        f"{n_ok:,}"
     )
 
-    report["global_coverage_noncovered_rate"] = (
-        float(
-            (
-                coverage_values
-                == False
-            ).mean()
-        )
-        if len(
-            coverage_values
-        )
-        else None
+    lines.append(
+        f"Erreurs V13.1 : "
+        f"{n_errors:,}"
     )
 
-    point_values = pd.to_numeric(
-        defined[
-            "point_estimate"
-        ],
-        errors="coerce",
+    lines.append(
+        f"Estimands définis : "
+        f"{n_defined:,}"
     )
 
-    report["n_point_estimates"] = int(
-        point_values.notna().sum()
+    lines.append(
+        f"IC disponibles : "
+        f"{n_ci_available:,}"
     )
 
-    report["point_estimate_exposure_rate"] = (
-        float(
-            point_values.notna().mean()
-        )
-        if len(
-            point_values
-        )
-        else None
+    lines.append(
+        "Couverture inconditionnelle : "
+        f"{_format_pct(coverage_unconditional)}"
     )
 
-    errors = pd.to_numeric(
-        defined[
-            "point_error"
-        ],
-        errors="coerce",
-    ).dropna()
-
-    squared_errors = pd.to_numeric(
-        defined[
-            "squared_error"
-        ],
-        errors="coerce",
-    ).dropna()
-
-    report["global_bias"] = (
-        float(
-            errors.mean()
-        )
-        if len(
-            errors
-        )
-        else None
+    lines.append(
+        "Couverture conditionnelle : "
+        f"{_format_pct(coverage_conditional)}"
     )
 
-    report["global_rmse"] = (
-        float(
+    lines.append(
+        "Biais moyen : "
+        f"{_format_float(point_errors.mean())}"
+        if len(point_errors)
+        else "Biais moyen : NA"
+    )
+
+    lines.append(
+        "RMSE : "
+        f"{_format_float("
             math.sqrt(
                 squared_errors.mean()
             )
-        )
-        if len(
-            squared_errors
-        )
-        else None
+        )}"
+        if len(squared_errors)
+        else "RMSE : NA"
     )
 
-    ci_available = (
-        defined[
-            "ci_available"
+    lines.append(
+        ""
+    )
+
+    lines.append(
+        "INTERPRÉTATION DE LA COUVERTURE"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    lines.append(
+        "La couverture inconditionnelle traite un IC "
+        "indisponible comme non couvrant."
+    )
+
+    lines.append(
+        "La couverture conditionnelle ne considère "
+        "que les IC effectivement disponibles."
+    )
+
+    lines.append(
+        "Ces deux quantités ne doivent pas être "
+        "confondues."
+    )
+
+    lines.append(
+        ""
+    )
+
+    lines.append(
+        "CAS CONSTANT"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    constant_dz = details.loc[
+        (
+            details["family"]
+            == "constant"
+        )
+        & (
+            details["metric"]
+            == "cohen_dz"
+        )
+    ]
+
+    if len(constant_dz):
+        lines.append(
+            "Cohen dz est traité comme indéfini "
+            "pour la famille constant."
+        )
+        lines.append(
+            "Le target_dz de ces scénarios est une "
+            "étiquette de scénario, pas un estimand "
+            "Cohen dz défini."
+        )
+
+    lines.append(
+        ""
+    )
+
+    lines.append(
+        "STABILITÉ"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    if stability_summary is None:
+        lines.append(
+            "Audit de stabilité non exécuté."
+        )
+    elif stability_summary.empty:
+        lines.append(
+            "Audit de stabilité exécuté mais "
+            "aucun résumé disponible."
+        )
+    else:
+        max_within_point_sd = (
+            stability_summary[
+                "max_within_dataset_point_sd"
+            ].dropna()
+        )
+
+        if len(
+            max_within_point_sd
+        ):
+            lines.append(
+                "Maximum de SD intra-jeu "
+                "pour l'estimation ponctuelle : "
+                f"{max_within_point_sd.max():.6g}"
+            )
+
+        mean_ci_width_sd = (
+            stability_summary[
+                "mean_ci_width_sd"
+            ].dropna()
+        )
+
+        if len(
+            mean_ci_width_sd
+        ):
+            lines.append(
+                "Moyenne de la SD de largeur "
+                "d'IC : "
+                f"{mean_ci_width_sd.mean():.6g}"
+            )
+
+    lines.append(
+        ""
+    )
+
+    lines.append(
+        "AUDIT DES ERREURS"
+    )
+    lines.append(
+        "-" * 72
+    )
+
+    error_table = (
+        details.loc[
+            details["status"]
+            == "error",
+            [
+                "metric",
+                "error_type",
+                "error_message",
+            ],
         ]
-        .fillna(False)
+        .value_counts()
+        .reset_index(
+            name="count"
+        )
     )
 
-    report["ci_availability_rate"] = (
-        float(
-            ci_available.mean()
+    if error_table.empty:
+        lines.append(
+            "Aucune exception V13.1 observée."
         )
-        if len(
-            ci_available
-        )
-        else None
+    else:
+        for _, row in error_table.iterrows():
+            lines.append(
+                f"{row['metric']} | "
+                f"{row['error_type']} | "
+                f"{row['count']} | "
+                f"{row['error_message']}"
+            )
+
+    lines.append(
+        ""
     )
 
-    bootstrap_available = (
-        defined[
-            "bootstrap_available"
-        ]
-        .dropna()
+    lines.append(
+        "FIN DU RAPPORT"
     )
 
-    report["bootstrap_availability_rate"] = (
-        float(
-            bootstrap_available.mean()
-        )
-        if len(
-            bootstrap_available
-        )
-        else None
+    return "\n".join(
+        lines
     )
 
-    if len(
-        stability_summary
+
+# ============================================================
+# VALIDATION DES ARGUMENTS
+# ============================================================
+
+def validate_arguments(
+    args: argparse.Namespace,
+) -> None:
+    if (
+        args.n_simulations
+        < 1
     ):
-        stability_errors = pd.to_numeric(
-            stability_summary[
-                "mean_validation_error_rate"
-            ],
-            errors="coerce",
-        ).dropna()
-
-        report[
-            "stability_mean_validation_error_rate"
-        ] = (
-            float(
-                stability_errors.mean()
-            )
-            if len(
-                stability_errors
-            )
-            else None
+        raise ValueError(
+            "n_simulations doit être >= 1."
         )
 
-        stability_ci = pd.to_numeric(
-            stability_summary[
-                "mean_ci_available_rate"
-            ],
-            errors="coerce",
-        ).dropna()
-
-        report[
-            "stability_mean_ci_available_rate"
-        ] = (
-            float(
-                stability_ci.mean()
-            )
-            if len(
-                stability_ci
-            )
-            else None
+    if (
+        args.n_bootstrap
+        < MIN_AUDIT_BOOTSTRAP
+    ):
+        raise ValueError(
+            "n_bootstrap doit être >= "
+            f"{MIN_AUDIT_BOOTSTRAP}."
         )
 
-    else:
-        report[
-            "stability_mean_validation_error_rate"
-        ] = None
-
-        report[
-            "stability_mean_ci_available_rate"
-        ] = None
-
-    return report
-
-
-# ======================================================================
-# AFFICHAGE
-# ======================================================================
-
-def print_environment_report(
-    environment: Dict[str, Any],
-) -> None:
-
-    print()
-    print("=" * 72)
-    print("ENVIRONNEMENT V13.1")
-    print("=" * 72)
-
-    print(
-        f"Module       : {environment['module_path']}"
-    )
-
-    print(
-        f"Version      : {environment['version']}"
-    )
-
-    print(
-        f"Version cible: "
-        f"{environment['expected_version']}"
-    )
-
-    print(
-        "Version OK   : "
-        f"{environment['version_ok']}"
-    )
-
-    if environment[
-        "missing_functions"
-    ]:
-        print(
-            "Fonctions absentes : "
-            + ", ".join(
-                environment[
-                    "missing_functions"
-                ]
-            )
-        )
-    else:
-        print(
-            "Fonctions requises : OK"
+    if (
+        args.stability_datasets
+        < 1
+    ):
+        raise ValueError(
+            "stability_datasets doit être >= 1."
         )
 
-    print(
-        "Environnement OK : "
-        f"{environment['environment_ok']}"
-    )
+    if (
+        args.stability_bootstrap_seeds
+        < 1
+    ):
+        raise ValueError(
+            "stability_bootstrap_seeds doit être >= 1."
+        )
 
 
-def print_global_report(
-    report: Dict[str, Any],
-) -> None:
+# ============================================================
+# PARSAGE DES ARGUMENTS
+# ============================================================
 
-    print()
-    print("=" * 72)
-    print("RÉSULTAT GLOBAL DE L'AUDIT")
-    print("=" * 72)
-
-    print(
-        "Lignes de simulations : "
-        f"{report['n_simulation_rows']}"
-    )
-
-    print(
-        "Estimands définis      : "
-        f"{report['n_defined_estimands']}"
-    )
-
-    print(
-        "IC disponibles         : "
-        f"{report['ci_availability_rate']}"
-    )
-
-    print(
-        "Bootstrap disponibles  : "
-        f"{report['bootstrap_availability_rate']}"
-    )
-
-    print(
-        "Couverture globale     : "
-        f"{report['global_coverage']}"
-    )
-
-    print(
-        "Biais global           : "
-        f"{report['global_bias']}"
-    )
-
-    print(
-        "RMSE global            : "
-        f"{report['global_rmse']}"
-    )
-
-    print(
-        "Erreurs V13.1          : "
-        f"{report['n_exceptions']}"
-    )
-
-    print(
-        "Bootstrap indéterminable : "
-        f"{report['n_bootstrap_indeterminable']}"
-    )
-
-    print(
-        "IC indisponibles       : "
-        f"{report['n_ci_unavailable']}"
-    )
-
-    print()
-    print(
-        "ATTENTION : ces indicateurs sont descriptifs."
-    )
-    print(
-        "La décision finale doit être prise à partir"
-    )
-    print(
-        "des résumés par scénario et de l'audit de stabilité."
-    )
-
-
-# ======================================================================
-# ARGUMENTS
-# ======================================================================
-
-def parse_arguments() -> argparse.Namespace:
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Audit Monte Carlo de plasticity_v13_1."
+            "Audit Monte Carlo de plasticity_v13_1.py."
         )
     )
 
@@ -2675,7 +2714,8 @@ def parse_arguments() -> argparse.Namespace:
         type=int,
         default=DEFAULT_N_SIMULATIONS,
         help=(
-            "Nombre de simulations par scénario."
+            "Nombre de simulations par scénario "
+            "(défaut : 5000)."
         ),
     )
 
@@ -2685,27 +2725,9 @@ def parse_arguments() -> argparse.Namespace:
         default=DEFAULT_N_BOOTSTRAP,
         help=(
             "Nombre de réplications bootstrap "
-            "par validation V13.1."
-        ),
-    )
-
-    parser.add_argument(
-        "--stability-datasets",
-        type=int,
-        default=DEFAULT_STABILITY_DATASETS,
-        help=(
-            "Nombre de jeux de données fixes "
-            "pour l'audit de stabilité."
-        ),
-    )
-
-    parser.add_argument(
-        "--stability-seeds",
-        type=int,
-        default=DEFAULT_STABILITY_SEEDS,
-        help=(
-            "Nombre de seeds bootstrap par jeu "
-            "de données fixe."
+            "par appel V13.1 "
+            "(défaut : 5000). "
+            "V13.1 exige >= 1000."
         ),
     )
 
@@ -2714,289 +2736,206 @@ def parse_arguments() -> argparse.Namespace:
         type=int,
         default=DEFAULT_SEED,
         help=(
-            "Seed globale."
+            "Seed principal "
+            f"(défaut : {DEFAULT_SEED})."
         ),
     )
 
     parser.add_argument(
-        "--output-prefix",
+        "--prefix",
         type=str,
         default="audit_monte_carlo_v13_1",
         help=(
-            "Préfixe des fichiers CSV de sortie."
+            "Préfixe des fichiers de sortie."
         ),
     )
 
     parser.add_argument(
-        "--skip-stability",
-        action="store_true",
+        "--output-dir",
+        type=str,
+        default=".",
         help=(
-            "Ne pas exécuter l'audit de stabilité."
+            "Répertoire de sortie "
+            "(défaut : répertoire courant)."
         ),
     )
 
-    return parser.parse_args()
-
-
-# ======================================================================
-# MAIN
-# ======================================================================
-
-def main() -> int:
-
-    args = parse_arguments()
-
-    if args.n_simulations < 1:
-        print(
-            "ERREUR : --n-simulations doit être >= 1."
-        )
-        return 2
-
-    if args.n_bootstrap < 1:
-        print(
-            "ERREUR : --n-bootstrap doit être >= 1."
-        )
-        return 2
-
-    if args.stability_datasets < 1:
-        print(
-            "ERREUR : --stability-datasets doit être >= 1."
-        )
-        return 2
-
-    if args.stability_seeds < 1:
-        print(
-            "ERREUR : --stability-seeds doit être >= 1."
-        )
-        return 2
-
-    environment = (
-        verify_v13_environment()
+    parser.add_argument(
+        "--no-stability",
+        action="store_true",
+        help=(
+            "Désactive l'audit de stabilité."
+        ),
     )
 
-    print_environment_report(
-        environment
+    parser.add_argument(
+        "--stability-datasets",
+        type=int,
+        default=(
+            DEFAULT_N_STABILITY_DATASETS
+        ),
+        help=(
+            "Nombre de jeux de données fixes "
+            "par scénario pour la stabilité."
+        ),
     )
 
-    if not environment[
-        "environment_ok"
-    ]:
-        print()
-        print(
-            "AUDIT ARRÊTÉ : environnement V13.1 invalide."
-        )
-        return 1
-
-    n_scenarios = (
-        len(FAMILIES)
-        * len(N_VALUES)
-        * len(TARGET_DZ_VALUES)
-        * len(MISSING_RATES)
+    parser.add_argument(
+        "--stability-bootstrap-seeds",
+        type=int,
+        default=(
+            DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS
+        ),
+        help=(
+            "Nombre de seeds bootstrap par "
+            "jeu fixe pour la stabilité."
+        ),
     )
+
+    parser.add_argument(
+        "--force-large",
+        action="store_true",
+        help=(
+            "Autorise l'exécution au-delà de "
+            "la limite de sécurité de charge."
+        ),
+    )
+
+    parser.add_argument(
+        "--no-details",
+        action="store_true",
+        help=(
+            "N'écrit pas le CSV détaillé Monte Carlo."
+        ),
+    )
+
+    return parser
+
+
+# ============================================================
+# EXÉCUTION MONTE CARLO
+# ============================================================
+
+def run_monte_carlo(
+    args: argparse.Namespace,
+) -> pd.DataFrame:
+    rows: List[Dict[str, Any]] = []
 
     total_simulations = (
-        n_scenarios
+        count_scenarios()
         * args.n_simulations
     )
 
-    total_validation_calls = (
-        total_simulations
-        * len(METRICS)
-    )
+    completed = 0
 
-    print()
-    print("=" * 72)
-    print("CONFIGURATION DE L'AUDIT MONTE CARLO")
-    print("=" * 72)
+    for (
+        scenario_index,
+        family,
+        n,
+        target_dz,
+        missingness,
+    ) in iter_scenarios():
 
-    print(
-        f"Scénarios                  : {n_scenarios}"
-    )
+        print(
+            ""
+        )
 
-    print(
-        f"Simulations / scénario    : "
-        f"{args.n_simulations}"
-    )
+        print(
+            "Scénario "
+            f"{scenario_index + 1}/"
+            f"{count_scenarios()} : "
+            f"family={family}, "
+            f"n={n}, "
+            f"target_dz={target_dz}, "
+            f"missingness={missingness}",
+            flush=True,
+        )
 
-    print(
-        f"Simulations totales       : "
-        f"{total_simulations}"
-    )
-
-    print(
-        f"Métriques                 : "
-        f"{len(METRICS)}"
-    )
-
-    print(
-        f"Appels V13.1 attendus     : "
-        f"{total_validation_calls}"
-    )
-
-    print(
-        f"Bootstrap / validation    : "
-        f"{args.n_bootstrap}"
-    )
-
-    print(
-        f"Seuil raw                  : "
-        f"{MIN_EFFECT_RAW_MEAN_DIFFERENCE}"
-    )
-
-    print(
-        f"Seuil Cohen dz             : "
-        f"{MIN_EFFECT_COHEN_DZ}"
-    )
-
-    print(
-        f"Direction                  : "
-        f"{EXPECTED_DIRECTION}"
-    )
-
-    print(
-        f"Seed                       : "
-        f"{args.seed}"
-    )
-
-    print()
-    print(
-        "Démarrage Monte Carlo..."
-    )
-
-    details_rows: List[
-        Dict[str, Any]
-    ] = []
-
-    audit_start = time.time()
-
-    simulation_counter = 0
-
-    for family_index, family in enumerate(
-        FAMILIES
-    ):
-
-        for n_index, n in enumerate(
-            N_VALUES
+        for simulation_index in range(
+            args.n_simulations
         ):
-
-            for dz_index, target_dz in enumerate(
-                TARGET_DZ_VALUES
-            ):
-
-                for missing_index, missing_rate in enumerate(
-                    MISSING_RATES
-                ):
-
-                    scenario_index = (
+            simulation_rows = (
+                run_one_simulation(
+                    family=family,
+                    n=n,
+                    target_dz=target_dz,
+                    missingness=missingness,
+                    simulation_index=(
                         (
-                            (
-                                (
-                                    family_index
-                                    * len(N_VALUES)
-                                    + n_index
-                                )
-                                * len(
-                                    TARGET_DZ_VALUES
-                                )
-                                + dz_index
-                            )
-                            * len(
-                                MISSING_RATES
-                            )
-                            + missing_index
+                            scenario_index
+                            * args.n_simulations
                         )
-                    )
+                        + simulation_index
+                    ),
+                    base_seed=args.seed,
+                    n_bootstrap=(
+                        args.n_bootstrap
+                    ),
+                )
+            )
 
-                    print()
-                    print(
-                        f"[SCÉNARIO "
-                        f"{scenario_index + 1}/"
-                        f"{n_scenarios}] "
-                        f"family={family}, "
-                        f"n={n}, "
-                        f"dz={target_dz}, "
-                        f"missing={missing_rate}"
-                    )
+            rows.extend(
+                simulation_rows
+            )
 
-                    for simulation_index in range(
-                        args.n_simulations
-                    ):
+            completed += 1
 
-                        simulation_counter += 1
+            if (
+                completed % max(
+                    1,
+                    args.n_simulations
+                    // 10,
+                )
+                == 0
+                or completed
+                == total_simulations
+            ):
+                print(
+                    f"  progression : "
+                    f"{completed}/"
+                    f"{total_simulations}",
+                    flush=True,
+                )
 
-                        simulation_seed = (
-                            args.seed
-                            + (
-                                scenario_index
-                                * 1_000_000
-                            )
-                            + simulation_index
-                        )
-
-                        validation_seed = (
-                            args.seed
-                            + 10_000_000
-                            + (
-                                scenario_index
-                                * 1_000_000
-                            )
-                            + simulation_index
-                        )
-
-                        rows = (
-                            run_one_simulation(
-                                family=family,
-                                n=n,
-                                target_dz=target_dz,
-                                missing_rate=missing_rate,
-                                simulation_seed=(
-                                    simulation_seed
-                                ),
-                                validation_seed=(
-                                    validation_seed
-                                ),
-                                n_bootstrap=(
-                                    args.n_bootstrap
-                                ),
-                            )
-                        )
-
-                        details_rows.extend(
-                            rows
-                        )
-
-                    elapsed = (
-                        time.time()
-                        - audit_start
-                    )
-
-                    print(
-                        f"    terminé — "
-                        f"{args.n_simulations} simulations — "
-                        f"{elapsed:.1f} s"
-                    )
-
-    details = pd.DataFrame(
-        details_rows
+    return pd.DataFrame(
+        rows
     )
 
-    summary = summarize_details(
-        details
+
+# ============================================================
+# ÉCRITURE DES SORTIES
+# ============================================================
+
+def write_outputs(
+    output_dir: Path,
+    prefix: str,
+    details: pd.DataFrame,
+    summary: pd.DataFrame,
+    stability_details: Optional[pd.DataFrame],
+    stability_dataset_summary: Optional[pd.DataFrame],
+    stability_summary: Optional[pd.DataFrame],
+    report: str,
+    write_details: bool,
+) -> None:
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
     )
 
-    details_path = (
-        f"{args.output_prefix}"
-        "_details.csv"
-    )
+    if write_details:
+        details_path = (
+            output_dir
+            / f"{prefix}_details.csv"
+        )
+
+        details.to_csv(
+            details_path,
+            index=False,
+        )
 
     summary_path = (
-        f"{args.output_prefix}"
-        "_summary.csv"
-    )
-
-    details.to_csv(
-        details_path,
-        index=False,
+        output_dir
+        / f"{prefix}_summary.csv"
     )
 
     summary.to_csv(
@@ -3004,273 +2943,388 @@ def main() -> int:
         index=False,
     )
 
-    print()
-    print("=" * 72)
-    print("MONTE CARLO TERMINÉ")
-    print("=" * 72)
-
-    print(
-        f"Fichier détails : "
-        f"{os.path.abspath(details_path)}"
-    )
-
-    print(
-        f"Fichier résumé  : "
-        f"{os.path.abspath(summary_path)}"
-    )
-
-    stability_details_path = None
-    stability_dataset_summary_path = None
-    stability_summary_path = None
-
-    if not args.skip_stability:
-
-        print()
-        print("=" * 72)
-        print("AUDIT DE STABILITÉ")
-        print("=" * 72)
-
-        print(
-            f"Jeux de données fixes : "
-            f"{args.stability_datasets}"
-        )
-
-        print(
-            f"Seeds bootstrap       : "
-            f"{args.stability_seeds}"
-        )
-
+    if (
+        stability_details
+        is not None
+    ):
         (
+            output_dir
+            / f"{prefix}_stability_details.csv"
+        ).to_csv(
             stability_details,
+            index=False,
+        )
+
+    if (
+        stability_dataset_summary
+        is not None
+    ):
+        (
+            output_dir
+            / f"{prefix}_stability_dataset_summary.csv"
+        ).to_csv(
             stability_dataset_summary,
+            index=False,
+        )
+
+    if (
+        stability_summary
+        is not None
+    ):
+        (
+            output_dir
+            / f"{prefix}_stability_summary.csv"
+        ).to_csv(
             stability_summary,
-        ) = run_stability_audit(
-            seed=args.seed,
-            n_datasets=(
-                args.stability_datasets
-            ),
-            n_seeds=(
-                args.stability_seeds
+            index=False,
+        )
+
+    report_path = (
+        output_dir
+        / f"{prefix}_report.txt"
+    )
+
+    report_path.write_text(
+        report,
+        encoding="utf-8",
+    )
+
+
+# ============================================================
+# CORRECTION DU WRITE STABILITY
+# ============================================================
+
+def write_stability_outputs(
+    output_dir: Path,
+    prefix: str,
+    stability_details: pd.DataFrame,
+    stability_dataset_summary: pd.DataFrame,
+    stability_summary: pd.DataFrame,
+) -> None:
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    stability_details.to_csv(
+        output_dir
+        / f"{prefix}_stability_details.csv",
+        index=False,
+    )
+
+    stability_dataset_summary.to_csv(
+        output_dir
+        / f"{prefix}_stability_dataset_summary.csv",
+        index=False,
+    )
+
+    stability_summary.to_csv(
+        output_dir
+        / f"{prefix}_stability_summary.csv",
+        index=False,
+    )
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        validate_arguments(
+            args
+        )
+
+        validate_v13_environment()
+
+        output_dir = Path(
+            args.output_dir
+        )
+
+        stability_enabled = (
+            not args.no_stability
+        )
+
+        workload = estimate_workload(
+            n_simulations=(
+                args.n_simulations
             ),
             n_bootstrap=(
                 args.n_bootstrap
             ),
+            stability=(
+                stability_enabled
+            ),
+            n_stability_datasets=(
+                args.stability_datasets
+            ),
+            n_stability_bootstrap_seeds=(
+                args.stability_bootstrap_seeds
+            ),
         )
 
-        stability_details_path = (
-            f"{args.output_prefix}"
-            "_stability_details.csv"
+        print_workload(
+            workload
         )
 
-        stability_dataset_summary_path = (
-            f"{args.output_prefix}"
-            "_stability_dataset_summary.csv"
-        )
-
-        stability_summary_path = (
-            f"{args.output_prefix}"
-            "_stability_summary.csv"
-        )
-
-        stability_details.to_csv(
-            stability_details_path,
-            index=False,
-        )
-
-        stability_dataset_summary.to_csv(
-            stability_dataset_summary_path,
-            index=False,
-        )
-
-        stability_summary.to_csv(
-            stability_summary_path,
-            index=False,
-        )
-
-        print()
-        print(
-            "Stabilité terminée."
-        )
-
-        print(
-            "Détails : "
-            f"{os.path.abspath(stability_details_path)}"
-        )
-
-        print(
-            "Résumé par dataset : "
-            f"{os.path.abspath(stability_dataset_summary_path)}"
-        )
-
-        print(
-            "Résumé stabilité : "
-            f"{os.path.abspath(stability_summary_path)}"
-        )
-
-    else:
-        stability_summary = pd.DataFrame()
-
-        print()
-        print(
-            "Audit de stabilité ignoré."
-        )
-
-    global_report = build_global_report(
-        details=details,
-        summary=summary,
-        stability_summary=(
-            stability_summary
-        ),
-    )
-
-    print_global_report(
-        global_report
-    )
-
-    # --------------------------------------------------------------
-    # RAPPORT TEXTE
-    # --------------------------------------------------------------
-
-    report_path = (
-        f"{args.output_prefix}"
-        "_report.txt"
-    )
-
-    with open(
-        report_path,
-        "w",
-        encoding="utf-8",
-    ) as report_file:
-
-        report_file.write(
-            "AUDIT MONTE CARLO V13.1\n"
-        )
-        report_file.write(
-            "=" * 72
-            + "\n\n"
-        )
-
-        report_file.write(
-            f"Module : "
-            f"{environment['module_path']}\n"
-        )
-
-        report_file.write(
-            f"Version : "
-            f"{environment['version']}\n"
-        )
-
-        report_file.write(
-            f"Version attendue : "
-            f"{EXPECTED_V13_VERSION}\n\n"
-        )
-
-        report_file.write(
-            "CONFIGURATION\n"
-        )
-        report_file.write(
-            "-" * 72
-            + "\n"
-        )
-
-        report_file.write(
-            f"n_simulations = "
-            f"{args.n_simulations}\n"
-        )
-
-        report_file.write(
-            f"n_bootstrap = "
-            f"{args.n_bootstrap}\n"
-        )
-
-        report_file.write(
-            f"raw threshold = "
-            f"{MIN_EFFECT_RAW_MEAN_DIFFERENCE}\n"
-        )
-
-        report_file.write(
-            f"dz threshold = "
-            f"{MIN_EFFECT_COHEN_DZ}\n"
-        )
-
-        report_file.write(
-            f"direction = "
-            f"{EXPECTED_DIRECTION}\n"
-        )
-
-        report_file.write(
-            f"seed = "
-            f"{args.seed}\n\n"
-        )
-
-        report_file.write(
-            "RESULTATS GLOBAUX\n"
-        )
-        report_file.write(
-            "-" * 72
-            + "\n"
-        )
-
-        for key, value in (
-            global_report.items()
+        if (
+            workload[
+                "total_bootstrap_resamples"
+            ]
+            > MAX_ESTIMATED_BOOTSTRAP_RESAMPLES
+            and not args.force_large
         ):
-            report_file.write(
-                f"{key} = {value}\n"
+            print(
+                "",
+                file=sys.stderr,
             )
 
-        report_file.write(
-            "\n"
+            print(
+                "Exécution refusée par la "
+                "limite de sécurité de charge.",
+                file=sys.stderr,
+            )
+
+            print(
+                "Cette configuration représente "
+                f"{workload['total_bootstrap_resamples']:,} "
+                "rééchantillonnages bootstrap.",
+                file=sys.stderr,
+            )
+
+            print(
+                "Utiliser --force-large pour "
+                "autoriser explicitement cette charge.",
+                file=sys.stderr,
+            )
+
+            return 2
+
+        print(
+            ""
         )
 
-        report_file.write(
-            "INTERPRETATION\n"
-        )
-        report_file.write(
-            "-" * 72
-            + "\n"
+        print(
+            "Début de l'audit Monte Carlo...",
+            flush=True,
         )
 
-        report_file.write(
-            "Ce fichier ne constitue pas une preuve "
-            "de validite universelle de V13.1.\n"
+        details = run_monte_carlo(
+            args
         )
 
-        report_file.write(
-            "Il documente le comportement de V13.1 "
-            "dans les scenarios simules.\n"
+        summary = summarize_details(
+            details
         )
 
-        report_file.write(
-            "Les cas a estimand indefini doivent etre "
-            "interpretes comme tels et non comme des echecs.\n"
+        stability_details = None
+        stability_dataset_summary = None
+        stability_summary = None
+
+        if stability_enabled:
+            print(
+                ""
+            )
+
+            print(
+                "=" * 72
+            )
+
+            print(
+                "DÉBUT DE L'AUDIT DE STABILITÉ"
+            )
+
+            print(
+                "=" * 72,
+                flush=True,
+            )
+
+            (
+                stability_details,
+                stability_dataset_summary,
+                stability_summary,
+            ) = run_stability_audit(
+                base_seed=args.seed,
+                n_bootstrap=(
+                    args.n_bootstrap
+                ),
+                n_datasets=(
+                    args.stability_datasets
+                ),
+                n_bootstrap_seeds=(
+                    args.stability_bootstrap_seeds
+                ),
+            )
+
+        report = build_global_report(
+            details=details,
+            summary=summary,
+            stability_summary=(
+                stability_summary
+            ),
+            workload=workload,
+            args=args,
         )
 
-        report_file.write(
-            "Une couverture faible, des erreurs d'execution "
-            "ou une indisponibilite systematique des IC "
-            "doivent faire l'objet d'une analyse par scenario.\n"
+        output_dir.mkdir(
+            parents=True,
+            exist_ok=True,
         )
 
-    print()
-    print(
-        f"Rapport texte : "
-        f"{os.path.abspath(report_path)}"
-    )
+        if not args.no_details:
+            details.to_csv(
+                output_dir
+                / (
+                    f"{args.prefix}"
+                    "_details.csv"
+                ),
+                index=False,
+            )
 
-    print()
-    print("=" * 72)
-    print("AUDIT TERMINÉ")
-    print("=" * 72)
+        summary.to_csv(
+            output_dir
+            / (
+                f"{args.prefix}"
+                "_summary.csv"
+            ),
+            index=False,
+        )
 
-    print(
-        "Les résultats statistiques sont maintenant "
-        "dans les fichiers CSV."
-    )
+        if (
+            stability_details
+            is not None
+        ):
+            write_stability_outputs(
+                output_dir=(
+                    output_dir
+                ),
+                prefix=args.prefix,
+                stability_details=(
+                    stability_details
+                ),
+                stability_dataset_summary=(
+                    stability_dataset_summary
+                ),
+                stability_summary=(
+                    stability_summary
+                ),
+            )
 
-    return 0
+        report_path = (
+            output_dir
+            / (
+                f"{args.prefix}"
+                "_report.txt"
+            )
+        )
+
+        report_path.write_text(
+            report,
+            encoding="utf-8",
+        )
+
+        print(
+            ""
+        )
+
+        print(
+            "=" * 72
+        )
+
+        print(
+            "AUDIT TERMINÉ"
+        )
+
+        print(
+            "=" * 72
+        )
+
+        print(
+            f"Répertoire : "
+            f"{output_dir.resolve()}"
+        )
+
+        if not args.no_details:
+            print(
+                "Détails : "
+                f"{args.prefix}_details.csv"
+            )
+
+        print(
+            "Résumé : "
+            f"{args.prefix}_summary.csv"
+        )
+
+        if stability_enabled:
+            print(
+                "Stabilité : "
+                f"{args.prefix}_stability_details.csv"
+            )
+
+            print(
+                "Résumé stabilité dataset : "
+                f"{args.prefix}"
+                "_stability_dataset_summary.csv"
+            )
+
+            print(
+                "Résumé stabilité : "
+                f"{args.prefix}"
+                "_stability_summary.csv"
+            )
+
+        print(
+            "Rapport : "
+            f"{args.prefix}_report.txt"
+        )
+
+        print(
+            ""
+        )
+
+        print(
+            report
+        )
+
+        return 0
+
+    except KeyboardInterrupt:
+        print(
+            "\nAudit interrompu par l'utilisateur.",
+            file=sys.stderr,
+        )
+        return 130
+
+    except Exception as exc:
+        print(
+            "",
+            file=sys.stderr,
+        )
+
+        print(
+            "ERREUR FATALE DANS L'AUDIT",
+            file=sys.stderr,
+        )
+
+        print(
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+        print(
+            "",
+            file=sys.stderr,
+        )
+
+        traceback.print_exc()
+
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(
+    raise SystemExit(
         main()
-                            )
+                )
