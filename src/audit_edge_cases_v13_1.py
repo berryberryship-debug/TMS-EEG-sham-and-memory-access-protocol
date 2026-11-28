@@ -17,7 +17,7 @@ Objectifs :
 7. Vérifier la reproductibilité avec une graine identique.
 8. Vérifier les paramètres invalides.
 9. Vérifier la disponibilité des intervalles de confiance.
-10. Vérifier la cohérence entre les métriques et les résultats.
+10. Vérifier la cohérence entre les métriques et les résultats.\n11. Vérifier l'inversion des conditions et le changement d'échelle positif.
 
 Ce script ne modifie pas plasticity_v13_1.py.
 
@@ -101,15 +101,36 @@ def run_test(
 def expect_exception(
     name: str,
     function: Callable[[], Any],
+    expected_type: type = Exception,
+    expected_message: str = None,
 ) -> None:
     try:
         function()
 
     except Exception as exc:
+        if not isinstance(exc, expected_type):
+            record(
+                name,
+                "FAIL",
+                f"Type inattendu : {type(exc).__name__}: {exc}",
+            )
+            return
+
+        if (
+            expected_message is not None
+            and str(exc) != expected_message
+        ):
+            record(
+                name,
+                "FAIL",
+                f"Message inattendu : {exc}",
+            )
+            return
+
         record(
             name,
             "PASS",
-            f"Exception attendue : {type(exc).__name__}: {exc}",
+            f"Exception vérifiée : {type(exc).__name__}: {exc}",
         )
         return
 
@@ -351,6 +372,7 @@ def test_constant_dz_undefined() -> None:
     l'écart-type intra-sujet est nul.
 
     Cohen dz est donc indéfini.
+    L'exception est vérifiée par expect_exception.
     """
 
     validate_dz([0.4] * 5)
@@ -557,7 +579,145 @@ def test_reproducibility() -> str:
 
 
 # ============================================================
-# 7. DONNÉES MANQUANTES
+# 7. SYMÉTRIE ET INVARIANCE D'ÉCHELLE
+# ============================================================
+
+def test_condition_inversion() -> str:
+    """
+    D -> -D :
+    - l'effet estimé change de signe ;
+    - l'IC [low, high] devient [-high, -low].
+
+    Vérification pour la différence moyenne brute et Cohen dz.
+    """
+
+    differences = [
+        0.1, 0.3, 0.4, 0.5,
+        0.7, 0.2, 0.6, 0.8,
+    ]
+
+    for metric in ("raw_mean_difference", "cohen_dz"):
+        if metric == "raw_mean_difference":
+            original = validate_raw(
+                differences,
+                min_effect=0.01,
+                seed=SEED,
+            )
+            inverted = validate_raw(
+                [-x for x in differences],
+                min_effect=0.01,
+                seed=SEED,
+            )
+        else:
+            original = validate_dz(
+                differences,
+                min_effect=0.01,
+                seed=SEED,
+            )
+            inverted = validate_dz(
+                [-x for x in differences],
+                min_effect=0.01,
+                seed=SEED,
+            )
+
+        assert_true(
+            original["ci_available"] and inverted["ci_available"],
+            f"IC indisponible pour {metric}.",
+        )
+
+        assert_close(
+            inverted["effect_value"],
+            -original["effect_value"],
+            tolerance=1e-9,
+            message=f"Inversion de l'effet incorrecte pour {metric}.",
+        )
+
+        assert_close(
+            inverted["ci_low"],
+            -original["ci_high"],
+            tolerance=1e-9,
+            message=f"Borne basse incorrecte après inversion pour {metric}.",
+        )
+
+        assert_close(
+            inverted["ci_high"],
+            -original["ci_low"],
+            tolerance=1e-9,
+            message=f"Borne haute incorrecte après inversion pour {metric}.",
+        )
+
+    return "Inversion vérifiée pour la différence brute et Cohen dz."
+
+
+def test_positive_scale_transformation() -> str:
+    """
+    D -> aD, avec a > 0 :
+    - l'effet brut et son IC sont multipliés par a ;
+    - Cohen dz et son IC restent invariants.
+    """
+
+    differences = [
+        0.1, 0.3, 0.4, 0.5,
+        0.7, 0.2, 0.6, 0.8,
+    ]
+    factor = 3.7
+
+    raw_original = validate_raw(
+        differences,
+        min_effect=0.1,
+        seed=SEED,
+    )
+    raw_scaled = validate_raw(
+        [factor * x for x in differences],
+        min_effect=factor * 0.1,
+        seed=SEED,
+    )
+
+    assert_true(
+        raw_original["ci_available"] and raw_scaled["ci_available"],
+        "IC brut indisponible.",
+    )
+
+    for key in ("effect_value", "ci_low", "ci_high"):
+        assert_close(
+            raw_scaled[key],
+            factor * raw_original[key],
+            tolerance=1e-9,
+            message=f"Changement d'échelle incorrect pour {key}.",
+        )
+
+    dz_original = validate_dz(
+        differences,
+        min_effect=0.1,
+        seed=SEED,
+    )
+    dz_scaled = validate_dz(
+        [factor * x for x in differences],
+        min_effect=0.1,
+        seed=SEED,
+    )
+
+    assert_true(
+        dz_original["ci_available"] and dz_scaled["ci_available"],
+        "IC Cohen dz indisponible.",
+    )
+
+    for key in ("effect_value", "ci_low", "ci_high"):
+        assert_close(
+            dz_scaled[key],
+            dz_original[key],
+            tolerance=1e-9,
+            message=f"Invariance de Cohen dz non respectée pour {key}.",
+        )
+
+    return (
+        f"Facteur={factor}; effet brut et IC multipliés; "
+        "Cohen dz et IC invariants."
+    )
+
+
+# ============================================================
+# 8. DONNÉES MANQUANTES
 # ============================================================
 
 def make_missing_dataframe() -> pd.DataFrame:
@@ -890,6 +1050,8 @@ def execute_audit() -> None:
     expect_exception(
         "constant_dz_estimand_undefined",
         test_constant_dz_undefined,
+        expected_type=ValueError,
+        expected_message="L'effet choisi ne peut pas être calculé.",
     )
 
     run_test(
@@ -917,6 +1079,17 @@ def execute_audit() -> None:
     run_test(
         "same_seed_reproducibility",
         test_reproducibility,
+    )
+
+    # Symétrie et invariance d'échelle
+    run_test(
+        "condition_inversion",
+        test_condition_inversion,
+    )
+
+    run_test(
+        "positive_scale_transformation",
+        test_positive_scale_transformation,
     )
 
     # Valeurs manquantes
@@ -1084,6 +1257,8 @@ def export_results(output_dir: Path) -> None:
         "-" * 60,
         "Cet audit ne démontre pas la couverture statistique globale.",
         "Il ne remplace pas l'audit de stabilité du bootstrap.",
+        "L'inversion des conditions et le changement d'échelle positif",
+        "sont testés pour les deux métriques.",
         "Le test de traçabilité des identifiants rééchantillonnés",
         "sera traité dans audit_bootstrap_v13_1.py.",
         "Le cas d'une seule réplication valide n'est pas forcé ici :",
