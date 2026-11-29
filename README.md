@@ -1,1088 +1,435 @@
-# NK-LSTM-PATH
+TMS–EEG — README de récupération
 
-**Reconstruction de l'information historique et géométrie endogène dans les paysages adaptatifs de Kauffman**
+Reconstruction documentaire du projet expérimental et analytique
 
-Modélisation multi-échelle des paysages NK, des trajectoires adaptatives, des structures de fibrés discrets et des représentations temporelles par réseaux LSTM.
+- Auteur : Xioranne Lessard
+- Projet : Axiomes Base Labs
+- Domaine : Neurosciences cognitives, TMS–EEG, mémoire de travail, accessibilité représentationnelle et plasticité
+- Statut : Document de récupération — reconstruction à partir de l’historique des échanges
+- Version : Reconstruction initiale
+- Date : 29 novembre 2026
 
-- **Auteur :** Xioranne Lessard
-- **Projet :** Axiomes Base Labs
-- **Version :** 0.4 — Audit algébrique exact \(N=3\), audits numériques de non-commutativité \(N=6\), balayage de l'intensité de transport et audit de reproductibilité multi-graines.
-- **Statut :** Recherche exploratoire. L'audit algébrique à \(N=3\), le balayage numérique à \(N=6\) et l'audit multi-graines ont été exécutés. Une suite de huit tests de validation de `trajectories.py` est implémentée. Son exécution complète reste à confirmer. La validation de la dynamique jointe, de la persistance temporelle de l'accessibilité et de l'inférence LSTM demeure ouverte.
+«Avertissement documentaire
 
----
+Ce README est une reconstruction du document perdu. Il ne constitue pas une copie du fichier original et ne certifie pas l’état actuel du dépôt, des scripts ou des résultats expérimentaux.
 
-## 1. Présentation
-
-**NK-LSTM-PATH** est un projet de recherche computationnelle consacré à l'étude de l'information historique portée par les trajectoires évolutives dans les paysages adaptatifs de Kauffman.
-
-Le modèle NK classique décrit un paysage de fitness dans lequel la contribution de chaque composant dépend de son état et de ses interactions avec \(K\) autres composants. Une dynamique évolutive construite sur ce paysage peut être markovienne lorsque l'état du système contient toutes les variables nécessaires à la détermination de son évolution future.
-
-NK-LSTM-PATH introduit une structure supplémentaire : une **fibre adaptative**, représentée par une matrice d'interactions \(J\), transportée et transformée au cours des mutations.
-
-Le modèle distingue ainsi deux niveaux :
-
-- une configuration combinatoire \(X\), qui décrit l'état présent des composants ;
-- une structure d'interactions \(J\), qui dépend des mises à jour successives et peut donc porter une information sur l'histoire du système.
-
-La question expérimentale consiste à déterminer dans quelle mesure deux trajectoires aboutissant à une même configuration \(X\) peuvent conserver des structures de couplage différentes et produire des observables de transition distinctes.
-
-Le projet examine trois propriétés :
-
-1. **Non-commutativité du transport :** deux mutations appliquées dans des ordres différents peuvent-elles produire des fibres finales distinctes ?
-2. **Mémoire métrique :** la différence entre deux fibres peut-elle persister temporairement avant de s'atténuer sous l'effet de la dissipation ?
-3. **Mémoire d'accessibilité :** les différences entre les fibres peuvent-elles modifier les transitions accessibles depuis une configuration donnée ?
-
-Il faut distinguer la mémoire portée par une variable d'état de la non-markovianité du système. Si l'état complet est \((X,J)\), l'information historique encodée dans \(J\) peut être intégrée à un processus markovien sur cet espace augmenté. La mémoire est alors portée par la structure présente de la fibre, même si elle provient de l'histoire antérieure.
-
-Les résultats numériques présentés dans cette version établissent une non-commutativité mesurée dans le protocole discret étudié. Ils ne démontrent pas encore une mémoire persistante après dissipation ni une propriété cognitive du réseau LSTM.
+Les éléments sont distingués selon leur niveau de confirmation. Aucun résultat expérimental non retrouvé n’est reconstitué ou supposé.»
 
 ---
 
-## 2. Question fondamentale et observables
+1. Présentation du projet
 
-Une configuration présente \(X\) suffit-elle à caractériser les possibilités d'évolution future, ou faut-il également connaître la structure d'interactions \(J\) construite au cours de l'histoire ?
+Le projet TMS–EEG porte sur l’accessibilité fonctionnelle des représentations associées à la mémoire de travail.
 
-Nous distinguons deux trajectoires, \(A\) et \(B\), qui partent d'un même état initial et subissent les mêmes mutations dans des ordres différents.
+La question centrale est la suivante :
 
-### 2.1 Mémoire métrique
+Une représentation associée à un contenu maintenu en mémoire de travail demeure-t-elle fonctionnellement accessible après une période de faible activité mesurable, et comment cette accessibilité varie-t-elle selon le type de stimulation et le site ciblé ?
 
-La distance entre les deux fibres est mesurée par :
+Le projet vise à distinguer plusieurs dimensions qui ne doivent pas être confondues :
 
-\[
-D_J(t)=\left\|J_A(t)-J_B(t)\right\|_F
-\]
+1. La persistance éventuelle d'une représentation.
+2. Son accessibilité à une procédure de décodage.
+3. Sa réactivation ou sa modification après stimulation.
+4. Sa relation avec la performance comportementale.
+5. Les effets associés à la plasticité.
 
-où \(\|\cdot\|_F\) désigne la norme de Frobenius.
+Une modification du décodage après stimulation ne démontre pas, à elle seule, un mécanisme synaptique particulier.
 
-Cette observable mesure la divergence géométrique entre deux structures d'interactions issues de trajectoires distinctes.
+Le cadre analytique doit donc maintenir une distinction entre les observations fonctionnelles, les inférences statistiques et les interprétations mécanistiques.
 
-### 2.2 Accessibilité
+2. Question scientifique principale
 
-L'accessibilité d'un nœud \(k\) est définie par :
+Le protocole cherche à examiner si l'information associée à un contenu de mémoire de travail peut être retrouvée ou décodée après une période pendant laquelle son activité manifeste est faible.
 
-\[
-A_k(J)=\sum_{j\neq k}J_{kj}^{2}
-\]
+L'accessibilité est évaluée à plusieurs moments :
 
-Pour un seuil \(\theta_A\), l'ensemble des transitions accessibles est :
+- Avant le ping de stimulation.
+- Après le ping de stimulation.
+- À travers la relation entre les mesures neurales et la prédiction comportementale.
 
-\[
-\mathcal{T}(X,J)
-=
-\{k\in\{1,\ldots,N\}\mid A_k(J)>\theta_A\}
-\]
+Le terme « accessibilité » désigne ici une propriété opérationnelle mesurée par le décodage et les indicateurs comportementaux. Il ne doit pas être assimilé automatiquement à la persistance d'un état neuronal particulier.
 
-Dans la règle actuelle, l'accessibilité dépend de \(J\), et non directement de \(X\). L'argument \(X\) est conservé pour situer l'observable dans l'état complet du système.
+3. Conditions expérimentales
 
-La différence d'accessibilité entre deux trajectoires est :
+Six conditions ont été identifiées dans l'historique du protocole.
 
-\[
-D_{\mathcal{T}}(t)
-=
-\operatorname{card}
-\left(
-\mathcal{T}(X,J_A(t))
-\triangle
-\mathcal{T}(X,J_B(t))
-\right)
-\]
+Identifiant| Condition
+"tms_target"| Stimulation TMS sur le site cible
+"sham_multisensory"| Condition sham multisensorielle
+"auditory_only"| Contrôle auditif seul
+"somatosensory_only"| Contrôle somatosensoriel seul
+"tms_control_site"| Stimulation TMS sur un site contrôle
+"no_stimulation"| Absence de stimulation
 
-où \(\triangle\) représente la différence symétrique entre ensembles.
+Ces conditions permettent de distinguer les effets associés à la stimulation ciblée de ceux qui pourraient être liés aux composantes sensorielles, à la stimulation d'un autre site ou à l'absence de stimulation.
 
-Une valeur non nulle signifie que les deux trajectoires ne possèdent pas exactement le même ensemble de nœuds accessibles au temps considéré.
+À vérifier dans le protocole original :
 
-### 2.3 Marge au seuil et limite mathématique
+- Les paramètres physiques de stimulation.
+- La définition exacte du site cible et du site contrôle.
+- Les caractéristiques temporelles des essais.
+- Les procédures de randomisation et de contrebalancement.
+- Les critères d'exclusion.
+- La correspondance exacte entre les identifiants informatiques et les conditions expérimentales.
 
-La marge au seuil est définie pour chaque trajectoire :
+Aucune valeur de ces paramètres n'est reconstruite ici.
 
-\[
-m_{k,A}(t)
-=
-\left|A_k(J_A(t))-\theta_A\right|
-\]
+4. Mesures d'accessibilité
 
-\[
-m_{k,B}(t)
-=
-\left|A_k(J_B(t))-\theta_A\right|
-\]
+Trois dimensions de mesure ont été identifiées.
 
-La marge permet de distinguer une différence d'accessibilité robuste d'une différence produite par la proximité immédiate du seuil.
+4.1 Décodage pré-ping
 
-Une contrainte mathématique doit toutefois être prise en compte dans l'interprétation de la mémoire d'accessibilité.
+Mesure de l'information décodable avant le ping de stimulation.
 
-Pour chaque site \(k\), en notant \(r_k^A\) et \(r_k^B\) les lignes correspondantes des deux matrices :
+Cette mesure fournit un point de comparaison pour l'accessibilité précédant la stimulation.
 
-\[
-\begin{aligned}
-\left|A_k(J_A)-A_k(J_B)\right|
-&=
-\left|\|r_k^A\|^2-\|r_k^B\|^2\right|\\
-&\leq
-\left(\|r_k^A\|+\|r_k^B\|\right)
-\|r_k^A-r_k^B\|\\
-&\leq
-\left(\|J_A\|_F+\|J_B\|_F\right)D_J
-\end{aligned}
-\]
+4.2 Décodage post-ping
 
-Si les deux masques diffèrent au site \(k\), le seuil \(\theta_A\) se trouve entre les deux valeurs d'accessibilité. Par conséquent :
+Mesure de l'information décodable après le ping.
 
-\[
-\min(m_{k,A},m_{k,B})
-\leq
-\left(\|J_A\|_F+\|J_B\|_F\right)D_J
-\]
+La comparaison pré/post permet d'examiner une modification de l'accessibilité associée à la stimulation.
 
-Cette relation impose une limite à l'hypothèse de persistance initialement envisagée.
+4.3 Prédiction comportementale
 
-Si les normes des fibres restent bornées et que :
+Évaluation de la relation entre les représentations décodées et la performance comportementale.
 
-\[
-D_J(t)\longrightarrow 0
-\]
+Cette mesure doit rester distincte du décodage neural : une association entre les deux ne signifie pas qu'ils mesurent exactement le même phénomène.
 
-alors toute divergence persistante des masques exige qu'au moins une des deux trajectoires se rapproche du seuil. Une différence d'accessibilité ne peut donc pas persister asymptotiquement avec une marge uniformément positive sur les deux trajectoires.
+5. Modèle statistique principal
 
-**Conséquence pour le protocole :**
+Le modèle retrouvé dans l'historique est :
 
-- Une divergence de \(D_{\mathcal T}\) pendant que \(D_J\) reste non nul peut être observée et mesurée.
-- Une divergence de masque lorsque les marges sont très faibles doit être interprétée comme une sensibilité au seuil.
-- Une persistance de l'accessibilité après convergence de \(J_A\) et \(J_B\), avec une marge uniformément positive, nécessiterait une règle d'accessibilité dépendante de l'histoire ou une variable supplémentaire, par exemple un mécanisme d'hystérésis.
+outcome ~ contenu * condition * site * delai + (1 | participant)
 
-Cette distinction constitue une contrainte de falsification pour les extensions du modèle.
+Il s'agit d'un modèle comprenant :
+
+- Le contenu.
+- La condition expérimentale.
+- Le site.
+- Le délai.
+- Les interactions entre ces facteurs.
+- Un intercept aléatoire par participant.
+
+La formule exacte doit être confrontée au code d'analyse original avant toute affirmation concernant son implémentation effective.
+
+Interactions d'intérêt
+
+Deux niveaux d'interaction ont été explicitement identifiés :
+
+contenu × condition
+
+et
+
+contenu × site × condition
+
+Ces interactions doivent permettre d'examiner si les différences d'accessibilité dépendent du contenu représenté, du type de stimulation et du site ciblé.
+
+L'interaction complète impliquant le délai doit également être interprétée en fonction du plan expérimental réellement exécuté.
+
+6. Volet complémentaire : plasticité
+
+Un volet complémentaire examine les différences potentielles de modification post-stimulation entre une condition de contrôle de plasticité et une condition perturbée.
+
+L'hypothèse comparative identifiée est :
+
+Δ_post(plasticity_control)
+    ≠
+Δ_post(plasticity_perturbed)
+
+Cette expression constitue une hypothèse à tester.
+
+Elle ne représente pas un résultat acquis.
+
+Distinction conceptuelle
+
+Il faut distinguer :
+
+- Une modification du signal mesuré.
+- Une modification de l'accessibilité au décodage.
+- Une modification de la performance comportementale.
+- Une modification de la plasticité fonctionnelle.
+- Un mécanisme synaptique précis.
+
+Les observations des premières catégories ne suffisent pas, isolément, à établir les dernières.
+
+Le volet plasticité doit donc être présenté comme une hypothèse expérimentale et non comme une démonstration mécanistique.
+
+7. Architecture logicielle retrouvée
+
+L'arborescence suivante a été identifiée dans l'historique des échanges.
+
+Elle représente une architecture historique, et non une inspection du dépôt courant.
+
+config/
+    conditions.yaml
+
+docs/
+
+scripts/
+    run_analysis.py
+
+src/
+    conditions.py
+    analysis.py
+    accessibility.py
+    plasticity.py
+    make_demo_data.py
+
+tests/
+
+plasticity_v13_1.py
+audit_edge_cases_v13_1.py
+audit_monte_carlo.py
+test_bootstrap_instrumentation_external_v13_1.py
+
+Rôle des modules — interprétation à vérifier
+
+Élément| Rôle associé dans l'architecture
+"conditions.yaml"| Définition des conditions expérimentales
+"conditions.py"| Gestion des conditions
+"analysis.py"| Analyse statistique
+"accessibility.py"| Mesures d'accessibilité
+"plasticity.py"| Analyse du volet plasticité
+"make_demo_data.py"| Génération de données de démonstration
+"run_analysis.py"| Point d'entrée de l'analyse
+"tests/"| Tests logiciels
+"plasticity_v13_1.py"| Moteur de plasticité V13.1
+"audit_edge_cases_v13_1.py"| Audit des cas limites
+"audit_monte_carlo.py"| Audit Monte Carlo
+"test_bootstrap_instrumentation_external_v13_1.py"| Tests d'instrumentation bootstrap externe
+
+Les responsabilités exactes et les dépendances entre modules doivent être vérifiées dans les fichiers.
+
+8. Registre des validations logicielles retrouvées
+
+Les éléments suivants ont été rapportés dans l'historique.
+
+Élément| Résultat rapporté| Statut documentaire
+Audit des cas limites V13.1| 29/29 réussis| Confirmé dans l'historique
+Tests d'instrumentation bootstrap externe| 9/9 réussis| Confirmé dans l'historique
+Audit bootstrap| 22/22 réussis| Confirmé dans l'historique
+Résultats expérimentaux TMS–EEG| Non retrouvés| Inconnu
+
+Ces validations sont des résultats de tests logiciels. Elles ne constituent pas des résultats expérimentaux neuroscientifiques.
+
+Les journaux d'exécution originaux doivent être récupérés pour confirmer les versions, les commandes et les conditions d'exécution.
+
+9. Limites méthodologiques identifiées
+
+Plusieurs points de vigilance ont été relevés dans les échanges antérieurs.
+
+Ils doivent être traités comme des limites identifiées à un moment du développement, et non comme une description garantie de la dernière version du code.
+
+9.1 Équivalence et approche bayésienne
+
+Le test d'équivalence et l'approche bayésienne avaient été signalés comme non implémentés.
+
+Leur état actuel reste à vérifier.
+
+Une absence de différence statistiquement significative ne démontre pas l'équivalence entre deux conditions.
+
+9.2 Permutations statistiques
+
+Des permutations globales plutôt que des permutations réalisées au sein des participants avaient été signalées.
+
+La structure de dépendance des observations doit être respectée dans toute procédure de permutation.
+
+9.3 Validation croisée
+
+Une validation croisée non groupée par participant avait été signalée.
+
+Si l'objectif est de mesurer la généralisation à de nouveaux participants, la séparation des ensembles d'entraînement et de test doit tenir compte de l'identité des participants.
+
+9.4 Tests statistiques appariés
+
+L'utilisation de "ttest_rel" avait été relevée.
+
+Son adéquation dépend de la structure réelle des observations, des appariements et des hypothèses statistiques.
+
+9.5 Incompatibilité de schéma
+
+Une incompatibilité entre certains éléments du protocole et de l'analyse avait également été signalée.
+
+Il faut vérifier la cohérence entre :
+
+- Les identifiants de conditions.
+- Les variables du jeu de données.
+- Les facteurs du modèle.
+- Les unités d'observation.
+- Les mesures répétées.
+- Les identifiants des participants.
+
+10. Séparation des chantiers V13.1 et TMS–EEG
+
+Un point documentaire est particulièrement important.
+
+Le projet TMS–EEG et les audits du moteur de plasticité V13.1 ont été discutés dans des échanges rapprochés.
+
+Ils ne doivent pas être fusionnés.
+
+10.1 Audit Monte Carlo 2
+
+Le 29 novembre 2026, un travail distinct portant sur "audit_monte_carlo2.py" a été discuté.
+
+Les données retrouvées sont :
+
+Indicateur| Résultat du pilote rapporté
+Scénarios| 288
+Cellules| 576
+Résultats valides| 0
+Erreurs| 558
+Données insuffisantes| 18
+
+L'erreur dominante rapportée était :
+
+SimulationResultRow() got multiple values
+for keyword argument 'point_estimate'
+
+Un correctif introduisant "success_record_kwargs" a ensuite été mentionné.
+
+Le rapport initial annonçait :
+
+AUDIT SCIENTIFIQUE ACHEVÉ AVEC SUCCÈS
+
+Cette annonce était incompatible avec le bilan du pilote, qui ne comportait aucun résultat valide.
+
+Le statut de cet audit ne peut donc pas être présenté comme une validation scientifique réussie.
+
+10.2 Consigne de séparation
+
+Les fichiers suivants appartiennent au chantier V13.1 :
+
+plasticity_v13_1.py
+audit_monte_carlo.py
+audit_monte_carlo2.py
+audit_edge_cases_v13_1.py
+test_bootstrap_instrumentation_external_v13_1.py
+
+Ils ne doivent pas être présentés comme des résultats expérimentaux TMS–EEG.
+
+L'état exact des corrections de Monte Carlo 2 doit être vérifié séparément.
+
+11. Registre documentaire des éléments
+
+Élément| Classification
+Question scientifique sur l'accessibilité de la mémoire de travail| Confirmé dans l'historique
+Six conditions expérimentales| Confirmé dans l'historique
+Décodage pré-ping| Confirmé dans l'historique
+Décodage post-ping| Confirmé dans l'historique
+Prédiction comportementale| Confirmé dans l'historique
+Formule du modèle statistique| Confirmé dans l'historique
+Hypothèse comparative de plasticité| Confirmé comme hypothèse
+Arborescence logicielle| Reconstitution historique
+Résultats des audits logiciels| Confirmés dans l'historique, journaux à récupérer
+Résultats expérimentaux TMS–EEG| Inconnus
+État courant du dépôt| À vérifier
+Version finale du README perdu| Non récupérée
+État d'implémentation des limites méthodologiques| À vérifier
+
+12. Chronologie et bifurcations documentaires
+
+La chronologie ci-dessous ne prétend pas reconstituer toutes les étapes du projet. Elle préserve les distinctions nécessaires entre les chantiers.
+
+1. Protocole TMS–EEG : définition d'une question sur l'accessibilité des représentations de mémoire de travail après une période de faible activité.
+2. Structuration expérimentale : identification des six conditions et des mesures pré-ping, post-ping et comportementales.
+3. Modélisation statistique : formulation d'un modèle comprenant contenu, condition, site, délai et participant.
+4. Volet plasticité : formulation d'une hypothèse comparative entre contrôle et perturbation.
+5. Développement logiciel : organisation de modules d'analyse, d'accessibilité et de plasticité.
+6. Audits V13.1 : développement et validation de tests logiciels complémentaires.
+7. Audit Monte Carlo 2 : chantier distinct, marqué par un pilote comportant des erreurs de construction des résultats.
+8. Perte documentaire : le README TMS–EEG n'a pas été retrouvé dans les fichiers transmis au cours de la conversation.
+9. Reconstruction : création du présent document à partir des traces historiques disponibles.
+
+Les dates précises des premières étapes ne sont pas établies ici.
+
+13. Plan de récupération et de vérification
+
+L'ordre suivant vise à éviter de modifier ou de reconstruire des éléments avant d'en avoir établi l'état.
+
+Étape 1 — Préserver l'état courant
+
+- Récupérer une copie du dépôt actuel.
+- Identifier la branche et le dernier commit disponible.
+- Conserver une copie des fichiers avant toute modification.
+- Relever les versions et les dates des fichiers.
+
+Étape 2 — Vérifier l'architecture
+
+- Confirmer l'existence des modules de "src/".
+- Vérifier "config/conditions.yaml".
+- Identifier les scripts réellement exécutables.
+- Comparer les noms des variables entre protocole et analyse.
+
+Étape 3 — Vérifier le protocole
+
+- Retrouver les paramètres de stimulation.
+- Confirmer le site cible et le site contrôle.
+- Vérifier les délais et la chronologie des essais.
+- Confirmer les variables comportementales et neurales.
+
+Étape 4 — Vérifier les analyses
+
+- Examiner la formule statistique effectivement implémentée.
+- Vérifier la structure des effets aléatoires.
+- Examiner les permutations et la validation croisée.
+- Vérifier les procédures d'équivalence et les analyses bayésiennes.
+- Contrôler les unités d'observation et les appariements.
+
+Étape 5 — Récupérer les validations
+
+- Retrouver les journaux des audits.
+- Reproduire les commandes uniquement après vérification des versions.
+- Distinguer les tests réussis des simulations ayant échoué.
+- Ne pas assimiler les tests logiciels à une validation expérimentale.
+
+Étape 6 — Consolider le README
+
+Le présent document pourra être remplacé par une version définitive lorsque les fichiers et résultats auront été vérifiés.
+
+14. Critères de clôture documentaire
+
+Le README définitif devra inclure :
+
+- La version exacte du protocole.
+- La liste des conditions et leurs paramètres.
+- La chronologie des essais.
+- Les variables et mesures réellement utilisées.
+- La formule statistique effectivement exécutée.
+- Les hypothèses préenregistrées, si applicables.
+- Les analyses réalisées et leurs résultats.
+- Les validations logicielles reproductibles.
+- Les limites méthodologiques restantes.
+- Les versions des scripts et les références des données.
+- Les décisions de clôture et les éléments non résolus.
+
+Aucune validation ne devra être annoncée sans résultat vérifiable correspondant.
+
+15. État actuel de cette reconstruction
+
+Ce qui est récupéré :
+
+- La question scientifique générale.
+- Les six conditions expérimentales.
+- Les trois dimensions de mesure.
+- Le modèle statistique principal rapporté.
+- Le volet complémentaire de plasticité.
+- Une architecture logicielle historique.
+- Plusieurs résultats d'audits logiciels rapportés.
+- Des limites méthodologiques identifiées.
+
+Ce qui manque encore :
+
+- Le README original.
+- L'état courant et vérifié du dépôt.
+- Le protocole expérimental complet.
+- Les paramètres détaillés de stimulation.
+- Les résultats expérimentaux TMS–EEG.
+- Les journaux d'exécution originaux.
+- La confirmation des corrections méthodologiques.
 
 ---
 
-## 3. Architecture conceptuelle et dynamique jointe
+Fin du document de récupération — TMS–EEG
 
-Le modèle s'organise autour d'une base combinatoire et d'une fibre adaptative.
-
-### A — Base combinatoire : paysage natif
-
-L'espace des configurations est l'hypercube :
-
-\[
-X=(s_1,\ldots,s_N)\in\{-1,+1\}^N
-\]
-
-En bijection avec \(\{0,1\}^N\) :
-
-\[
-x_i=\frac{s_i+1}{2}
-\]
-
-La fitness native \(F_{\mathrm{NK}}(X)\) est déterminée par le paysage NK.
-
-Chaque composant possède une contribution locale dépendant de son état et des \(K\) autres composants associés à son voisinage épistatique.
-
-### B — Fibre adaptative et connexion discrète
-
-Au-dessus de chaque configuration, la fibre est représentée par :
-
-\[
-J\in\mathrm{Sym}_N(\mathbb R)
-\]
-
-avec :
-
-\[
-J=J^T,\qquad J_{ii}=0
-\]
-
-La matrice \(J\) représente la structure des interactions adaptatives entre les composants.
-
-#### Convention stricte post-flip
-
-Lorsqu'un nœud \(k\) mute, son spin bascule d'abord :
-
-\[
-s_k'=-s_k
-\]
-
-Le transport est ensuite évalué sur l'état post-flip \(X'\).
-
-Pour \(i\neq j\), la fonction de transport est :
-
-\[
-\Psi_{ij}(X',J)
-=
-\frac{1}{2}
-\sum_{r\notin\{i,j\}}
-(J_{jr}+J_{ir})s_r'
-\]
-
-Seules les arêtes incidentes au nœud muté \(k\) sont mises à jour :
-
-\[
-J'_{kj}
-=
-J_{kj}+\eta\Psi_{kj}(X',J)
-\]
-
-La symétrie est conservée par :
-
-\[
-J'_{jk}=J'_{kj}
-\]
-
-et la diagonale demeure nulle.
-
-Le paramètre \(\eta\) contrôle l'intensité du transport.
-
-#### Comparaison des ordres de mutation
-
-Pour deux nœuds distincts \(k\) et \(m\), les deux compositions sont :
-
-\[
-U_m\circ U_k
-\qquad\text{et}\qquad
-U_k\circ U_m
-\]
-
-Les flips sur la base combinatoire commutent :
-
-\[
-X^{(k)(m)}=X^{(m)(k)}
-\qquad(k\neq m)
-\]
-
-La fibre, en revanche, peut dépendre de l'ordre d'application des transports.
-
-On définit l'observable de non-commutativité :
-
-\[
-\mathcal{C}_{km}(X,J)
-=
-\left\|
-J_{k\rightarrow m}
--
-J_{m\rightarrow k}
-\right\|_F
-\]
-
-où les deux matrices finales sont obtenues en appliquant les mutations et les transports dans les ordres indiqués.
-
-Une valeur strictement positive caractérise une dépendance à l'ordre dans la règle de transport étudiée.
-
-Dans ce projet, cette différence est interprétée opérationnellement comme une courbure discrète ou une holonomie de face. Cette terminologie désigne une propriété des compositions de transports. Elle ne constitue pas, à elle seule, une démonstration de toutes les propriétés d'une connexion géométrique continue.
-
-### C — Dynamique jointe et sélection
-
-La dynamique complète envisagée associe trois mécanismes :
-
-1. mutation de la base ;
-2. transport instantané de la fibre lors d'une mutation acceptée ;
-3. dissipation continue entre les mutations.
-
-#### 1. Fitness étendue
-
-La fitness du système est définie par :
-
-\[
-F(X,J)
-=
-F_{\mathrm{NK}}(X)
-+
-\lambda\sum_{i<j}J_{ij}s_is_j
-\]
-
-Pour une matrice symétrique à diagonale nulle :
-
-\[
-F(X,J)
-=
-F_{\mathrm{NK}}(X)
-+
-\frac{\lambda}{2}X^TJX
-\]
-
-Le paramètre \(\lambda\) pondère la rétroaction de la fibre sur la sélection.
-
-Le cas :
-
-\[
-\lambda=0
-\]
-
-isole le régime dans lequel la fibre n'intervient pas dans la fitness, tout en pouvant continuer à évoluer par transport.
-
-#### 2. Mutation et taux de transition
-
-Le taux de bascule du nœud \(k\) est :
-
-\[
-w_k(X,J)
-=
-\mu a_k(J)
-\min\left(1,e^{\beta\Delta F_k(X,J)}\right)
-\]
-
-avec :
-
-\[
-\Delta F_k(X,J)
-=
-F(X^{(k)},J)-F(X,J)
-\]
-
-et :
-
-\[
-a_k(J)=\mathbf{1}[A_k(J)>\theta_A]
-\]
-
-où :
-
-- \(\mu\) est l'échelle des taux ;
-- \(\beta\) contrôle la sensibilité à la variation de fitness ;
-- \(\theta_A\) est le seuil d'accessibilité ;
-- \(\lambda\) pondère le couplage dans la fitness.
-
-Dans cette règle, le taux est évalué sur l'état courant \((X,J)\). Lorsqu'une mutation est acceptée, le spin bascule, puis le transport post-flip met à jour la fibre.
-
-La transition complète est donc une mise à jour de l'état augmenté :
-
-\[
-(X,J)
-\longrightarrow
-\left(X^{(k)},U_k(J)\right)
-\]
-
-#### 3. Dissipation continue
-
-Entre deux mutations, la fibre est conçue pour relaxer exponentiellement vers une matrice de référence \(J^{(0)}\) :
-
-\[
-\frac{dJ}{dt}
-=
--\gamma(J-J^{(0)})
-\]
-
-La solution entre deux événements est :
-
-\[
-J(t)
-=
-J^{(0)}
-+
-\left(J(t_0)-J^{(0)}\right)
-e^{-\gamma(t-t_0)}
-\]
-
-où \(\gamma\) est le coefficient de dissipation.
-
-Cette évolution préserve la symétrie et la diagonale nulle lorsque \(J(t_0)\) et \(J^{(0)}\) respectent ces contraintes.
-
-#### 4. Méthode d'intégration stochastique
-
-La simulation par amincissement d'Ogata (*thinning*) est implémentée dans le moteur de trajectoires. Un simulateur analytique par morceaux, `simulate_exact_piecewise_lambda0`, est également prévu comme contrôle lorsque \(\lambda=0\).
-
-Sous les conditions :
-
-\[
-\mu\geq0,\qquad 0\leq a_k(J)\leq1
-\]
-
-et :
-
-\[
-0\leq\min(1,e^{\beta\Delta F_k})\leq1
-\]
-
-on obtient :
-
-\[
-0\leq w_k(X,J)\leq\mu
-\]
-
-et donc :
-
-\[
-\sum_{k=1}^{N}w_k(X,J)\leq N\mu
-\]
-
-Cette borne fournit une intensité supérieure pour le processus de proposition utilisé par l'amincissement.
-
-La suite de tests de `trajectories.py` contient notamment des vérifications de la borne d'intensité, de la dissipation analytique, du transport post-flip, de la conservation du risque intégré et de la comparaison en loi des deux simulateurs à \(\lambda=0\).
-
-La réussite de l'ensemble de ces tests doit être confirmée par leur exécution complète.
-
-### D — Reconstruction temporelle par LSTM
-
-Les réseaux *Long Short-Term Memory* sont envisagés comme observateurs temporels de la fibre adaptative.
-
-L'entrée principale est la séquence des configurations :
-
-\[
-X_{t_0},X_{t_1},\ldots,X_{t_n}
-\]
-
-L'objectif est de reconstruire une estimation de la fibre latente :
-
-\[
-\widehat J_t
-=
-\operatorname{LSTM}(X_{t_0},\ldots,X_t)
-\]
-
-Le projet examine si la séquence historique permet d'estimer une structure d'interactions qui n'est pas déterminée par la seule configuration présente \(X_t\).
-
-Cette capacité doit être évaluée par comparaison avec des modèles de référence, sur des trajectoires et des paysages de test séparés de l'entraînement.
-
-Aucune supériorité du LSTM sur les modèles de référence n'est revendiquée à ce stade.
-
----
-
-## 4. Modèles expérimentaux comparés
-
-Quatre architectures d'inférence sont prévues.
-
-| Modèle | Entrée | Fonction |
-| :--- | :--- | :--- |
-| M1 — État présent | \(X_t\) | Référence instantanée |
-| M2 — État et fitness | \(X_t,F_t\) | Référence enrichie |
-| M3 — Fenêtre historique | Fenêtre finie de \(X\) | Mémoire explicite non récurrente |
-| M4 — Séquence historique | Séquence de \(X\) | Inférence récurrente par LSTM |
-
-### Plan factoriel \(2\times2\) de la dynamique
-
-Le plan expérimental prévu croise la règle de transport et la rétroaction de la fibre sur la fitness.
-
-| Règle de transport | Avec rétroaction \((\lambda\neq0)\) | Sans rétroaction \((\lambda=0)\) |
-| :--- | :--- | :--- |
-| Transport symétrique non commutatif | Modèle complet | Transport symétrique pur |
-| Transport intégrable commutatif | Rétroaction sans non-commutativité du transport | Ligne de base |
-
-Ce plan doit permettre de distinguer les effets associés à la non-commutativité de ceux associés à la rétroaction sélective.
-
-Son exécution complète et l'évaluation statistique des quatre conditions restent à réaliser.
-
----
-
-## 5. Protocoles expérimentaux et résultats
-
-Les validations sont organisées selon deux échelles principales :
-
-- \(N=3\) : audit algébrique exact sur une face élémentaire ;
-- \(N=6\) : comparaison numérique des ordres de mutation, balayage de \(\eta\) et audits de reproductibilité multi-graines.
-
-Les simulations dynamiques de plus grande échelle, notamment \(N=8\) et \(N=20\), ne sont pas encore validées.
-
-### 5.1 — Audit algébrique exact sur une face élémentaire, \(N=3\)
-
-On considère :
-
-\[
-X_0=(s_1,s_2,s_3)\in\{-1,+1\}^3
-\]
-
-et la matrice initiale :
-
-\[
-J^{(0)}
-=
-\begin{pmatrix}
-0&a&b\\
-a&0&c\\
-b&c&0
-\end{pmatrix}
-\]
-
-avec :
-
-\[
-a=J_{12}^{(0)},\qquad
-b=J_{13}^{(0)},\qquad
-c=J_{23}^{(0)}
-\]
-
-L'accessibilité du troisième nœud est :
-
-\[
-A_3(J)=J_{13}^{2}+J_{23}^{2}
-\]
-
-Les deux chemins comparés sont :
-
-\[
-A:1\rightarrow2
-\qquad\text{et}\qquad
-B:2\rightarrow1
-\]
-
-La convention stricte post-flip donne les ordres :
-
-\[
-J_A=U_2(U_1(J^{(0)}))
-\]
-
-\[
-J_B=U_1(U_2(J^{(0)}))
-\]
-
-En posant :
-
-\[
-\Delta J=J_A-J_B
-\]
-
-l'audit algébrique exact établit les ordres suivants :
-
-\[
-\Delta J_{12}=O(\eta^2)
-\]
-
-\[
-\Delta J_{13}=O(\eta)
-\]
-
-\[
-\Delta J_{23}=O(\eta)
-\]
-
-L'écart d'accessibilité s'écrit exactement :
-
-\[
-\begin{aligned}
-\Delta A_3
-&=
-\left(J_{13}^{(A)}\right)^2
--
-\left(J_{13}^{(B)}\right)^2\\
-&\quad+
-\left(J_{23}^{(A)}\right)^2
--
-\left(J_{23}^{(B)}\right)^2
-\end{aligned}
-\]
-
-soit :
-
-\[
-\begin{aligned}
-\Delta A_3
-&=
-\Delta J_{13}
-\left(J_{13}^{(A)}+J_{13}^{(B)}\right)\\
-&\quad+
-\Delta J_{23}
-\left(J_{23}^{(A)}+J_{23}^{(B)}\right)
-\end{aligned}
-\]
-
-Au premier ordre en \(\eta\) :
-
-\[
-\boxed{
-\Delta A_3
-=
-2\eta
-\left[
-b(a+c)s_2-c(a+b)s_1
-\right]
-+
-O(\eta^2)
-}
-\]
-
-Cet audit établit une expression analytique de l'écart d'accessibilité sur la face élémentaire étudiée.
-
-Il ne valide pas, à lui seul, la dynamique jointe avec dissipation ni la persistance temporelle de l'accessibilité.
-
-### 5.2 — Audit numérique de non-commutativité et balayage de \(\eta\), \(N=6\)
-
-Le protocole compare les deux ordres d'application de deux mutations distinctes :
-
-\[
-k\rightarrow m
-\qquad\text{et}\qquad
-m\rightarrow k
-\]
-
-#### Paramètres de référence
-
-| Paramètre | Valeur |
-| :--- | ---: |
-| Nombre de sites \(N\) | 6 |
-| Nombre de configurations initiales | 10 |
-| Paires distinctes par configuration | 15 |
-| Comparaisons par valeur de \(\eta\) | 150 |
-| Échelle initiale de \(J\) | 0.2 |
-| Graine du paysage NK | 7 |
-| Dépendances NK \(K\) | 3 |
-| \(\mu\) | 1.0 |
-| \(\beta\) | 1.0 |
-| \(\theta_A\) | 0.1 |
-| \(\lambda\) | 0.5 |
-
-Le même paysage NK est utilisé pour les comparaisons d'une valeur donnée de \(\eta\).
-
-Le balayage porte sur :
-
-\[
-\eta\in
-\{0,\;0.05,\;0.1,\;0.25,\;0.5,\;1.0\}
-\]
-
-Chaque ligne correspond à 150 comparaisons.
-
-#### Résultats du balayage
-
-| \(\eta\) | Comparaisons | Écart moyen \(\|J_A-J_B\|_F\) | Écart maximal | Erreur symétrie | Erreur diagonale | \(X\) identique | \(\Delta w\neq0\) | Désaccords \(D_{\mathcal T}\) |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0.00 | 150 | 0.000000 | 0.000000 | 0 | 0 | 100.0 % | 0.0 % | 0 / 900 (0.0 %) |
-| 0.05 | 150 | 0.037462 | 0.084396 | 0 | 0 | 100.0 % | 68.0 % | 20 / 900 (2.2 %) |
-| 0.10 | 150 | 0.075777 | 0.174236 | 0 | 0 | 100.0 % | 68.7 % | 34 / 900 (3.8 %) |
-| 0.25 | 150 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 80.0 % | 91 / 900 (10.1 %) |
-| 0.50 | 150 | 0.431533 | 1.118733 | 0 | 0 | 100.0 % | 93.3 % | 178 / 900 (19.8 %) |
-| 1.00 | 150 | 1.060533 | 3.053254 | 0 | 0 | 100.0 % | 97.3 % | 213 / 900 (23.7 %) |
-
-#### Définition exacte des indicateurs
-
-**Écart géométrique**
-
-L'écart moyen et l'écart maximal sont calculés sur les 150 comparaisons de matrices finales :
-
-\[
-D_J^{(q)}
-=
-\|J_A^{(q)}-J_B^{(q)}\|_F
-\]
-
-**Différence des taux**
-
-Une comparaison est comptée lorsque :
-
-\[
-\max_k
-|w_{A,k}-w_{B,k}|
->
-10^{-12}
-\]
-
-La colonne \(\Delta w\neq0\) représente le pourcentage de comparaisons satisfaisant ce critère. Il ne s'agit pas du pourcentage de composantes individuelles de taux différentes.
-
-**Désaccords d'accessibilité**
-
-Pour chaque comparaison \(q\) :
-
-\[
-D_{\mathcal T}^{(q)}
-=
-\operatorname{card}
-\left(
-\mathcal T(J_A^{(q)})
-\triangle
-\mathcal T(J_B^{(q)})
-\right)
-\]
-
-Le compteur agrégé est :
-
-\[
-C_{\mathcal T}
-=
-\sum_{q=1}^{150}D_{\mathcal T}^{(q)}
-\]
-
-Le pourcentage est calculé sur les \(150\times6=900\) comparaisons site par site :
-
-\[
-C_{\mathcal T}^{(\%)}
-=
-100\,
-\frac{C_{\mathcal T}}{150\times6}
-\]
-
-**Correction terminologique :** le compteur précédemment désigné comme « franchissements de seuil » mesure en réalité les désaccords entre les masques d'accessibilité finaux des deux chemins. Il ne mesure pas des franchissements temporels du seuil le long d'une trajectoire.
-
-#### Observations établies
-
-**Contrôle nul**
-
-À \(\eta=0\), les deux ordres conduisent à la même fibre :
-
-\[
-\|J_A-J_B\|_F=0
-\]
-
-Aucun désaccord de masque n'est observé.
-
-**Augmentation de l'écart géométrique**
-
-L'écart moyen et l'écart maximal augmentent pour chacune des valeurs de \(\eta\) testées.
-
-Dans cette grille, l'écart moyen passe de :
-
-\[
-0.037462\quad(\eta=0.05)
-\]
-
-à :
-
-\[
-1.060533\quad(\eta=1.0)
-\]
-
-Cette observation indique une augmentation de la non-commutativité mesurée avec l'intensité du transport, dans le domaine testé. Elle ne démontre pas une loi générale de croissance ni une relation analytique universelle avec \(\eta\).
-
-**Conservation de la base**
-
-La fraction d'états finaux \(X\) identiques est de 100 % pour toutes les valeurs de \(\eta\).
-
-Cela est cohérent avec la commutation de deux flips distincts sur la base combinatoire :
-
-\[
-X^{(k)(m)}=X^{(m)(k)}
-\]
-
-La divergence mesurée se situe donc dans la fibre \(J\), et non dans l'état final des spins pour ce protocole.
-
-**Conservation des contraintes structurelles**
-
-Les erreurs maximales de symétrie et de diagonale sont nulles pour toutes les valeurs de \(\eta\) :
-
-\[
-J=J^T
-\]
-
-\[
-J_{ii}=0
-\]
-
-Les contraintes structurelles testées sont donc respectées dans les 150 comparaisons de chaque ligne.
-
-**Transmission vers les observables de transition**
-
-La fraction de comparaisons présentant une différence non nulle entre les vecteurs de taux augmente globalement avec \(\eta\), de 68.0 % à \(\eta=0.05\) à 97.3 % à \(\eta=1.0\).
-
-La différence entre les fibres se répercute donc sur les taux calculés.
-
-Cette variation peut provenir des différences d'accessibilité et des termes de fitness. Le protocole présenté ne sépare pas encore quantitativement ces contributions.
-
-### 5.3 — Audit de reproductibilité multi-graines, \(N=6\)
-
-Un deuxième audit a été exécuté afin de séparer l'effet des conditions initiales de celui du paysage NK.
-
-Chaque exécution utilise :
-
-- \(N=6\) ;
-- 10 configurations initiales par graine ;
-- 15 paires distinctes par configuration ;
-- 150 comparaisons par ligne ;
-- \(\eta=0.25\) ;
-- \(\mu=1.0\) ;
-- \(\beta=1.0\) ;
-- \(\theta_A=0.1\) ;
-- \(\lambda=0.5\) ;
-- \(K=3\) ;
-- échelle initiale de \(J=0.2\).
-
-Les graines comparées sont :
-
-\[
-\{7,13,21,42,99\}
-\]
-
-L'audit comprend deux blocs indépendants.
-
-#### Bloc A — Variation de la graine initiale
-
-Le paysage NK est maintenu fixe :
-
-\[
-nk\_seed=7
-\]
-
-La graine initiale des configurations \(X_0,J_0\) varie.
-
-| Graine initiale | Graine NK | Écart moyen \(J\) | Écart maximal \(J\) | Err. sym. | Err. diag. | \(X\) identique | \(\Delta w\neq0\) | Désaccords \(D_{\mathcal T}\) |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 7 | 7 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 82.7 % | 91 (10.1 %) |
-| 13 | 7 | 0.205107 | 0.489502 | 0 | 0 | 100.0 % | 86.7 % | 77 (8.6 %) |
-| 21 | 7 | 0.188030 | 0.426054 | 0 | 0 | 100.0 % | 79.3 % | 90 (10.0 %) |
-| 42 | 7 | 0.198132 | 0.460827 | 0 | 0 | 100.0 % | 85.3 % | 90 (10.0 %) |
-| 99 | 7 | 0.217580 | 0.443931 | 0 | 0 | 100.0 % | 94.0 % | 100 (11.1 %) |
-
-Synthèse sur les cinq graines :
-
-| Indicateur | Moyenne ± écart-type |
-| :--- | :---: |
-| Écart moyen \(J\) | \(0.201280\pm0.009795\) |
-| Comparaisons avec \(\Delta w\neq0\) | \(85.6\%\pm4.9\%\) |
-| Désaccords \(D_{\mathcal T}\) | \(89.6\pm7.3\) |
-
-Ces résultats montrent une variabilité entre les configurations initiales dans le protocole testé.
-
-Les contraintes suivantes restent satisfaites :
-
-- \(X_A=X_B\) dans 100 % des comparaisons ;
-- erreur de symétrie nulle ;
-- erreur diagonale nulle.
-
-#### Bloc B — Variation de la graine du paysage NK
-
-La configuration initiale est maintenue fixe :
-
-\[
-init\_seed=7
-\]
-
-La graine du paysage NK varie.
-
-| Graine initiale | Graine NK | Écart moyen \(J\) | Écart maximal \(J\) | Err. sym. | Err. diag. | \(X\) identique | \(\Delta w\neq0\) | Désaccords \(D_{\mathcal T}\) |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 7 | 7 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 82.7 % | 91 (10.1 %) |
-| 7 | 13 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 81.3 % | 91 (10.1 %) |
-| 7 | 21 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 81.3 % | 91 (10.1 %) |
-| 7 | 42 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 80.0 % | 91 (10.1 %) |
-| 7 | 99 | 0.197552 | 0.478854 | 0 | 0 | 100.0 % | 81.3 % | 91 (10.1 %) |
-
-Synthèse sur les cinq paysages NK :
-
-| Indicateur | Moyenne ± écart-type |
-| :--- | :---: |
-| Écart moyen \(J\) | \(0.197552\pm0.000000\) |
-| Comparaisons avec \(\Delta w\neq0\) | \(81.3\%\pm0.8\%\) |
-| Désaccords \(D_{\mathcal T}\) | \(91.0\pm0.0\) |
-
-Les indicateurs géométriques sont invariants entre les cinq réalisations NK.
-
-Cette invariance est attendue de l'architecture actuelle : la fonction de transport `mutate_postflip` ne reçoit pas le paysage NK comme argument. Lorsque \(X_0,J_0,\eta\) et les paires de mutations sont identiques, changer le paysage NK ne modifie donc pas les fibres finales calculées.
-
-Le résultat constitue un contrôle de cohérence et de séparation des modules du code. Il ne constitue pas une découverte indépendante sur les paysages NK.
-
-Les taux de transition, en revanche, varient selon le paysage utilisé pour calculer la fitness. Le bloc B confirme ainsi une séparation entre :
-
-- la géométrie du transport, déterminée ici par les états initiaux et \(\eta\) ;
-- les taux calculés, qui dépendent également de la réalisation du paysage NK.
-
-#### Limite statistique de la synthèse
-
-Les écarts-types indiqués sont des écarts-types descriptifs calculés sur les cinq résultats par graine, avec la convention de population (`np.std`, `ddof=0`).
-
-Ils ne sont ni des intervalles de confiance ni des tests de significativité. Les cinq graines constituent un audit exploratoire de reproductibilité.
-
-#### Écart à réconcilier : 80.0 % contre 82.7 %
-
-Une différence numérique demeure entre deux exécutions réalisées avec les paramètres de référence :
-
-- l'ancien audit et le balayage de \(\eta\) rapportent 80.0 % de comparaisons avec \(\Delta w\neq0\) à \(\eta=0.25\) ;
-- le nouvel audit multi-graines rapporte 82.7 % pour `init_seed=7` et `nk_seed=7`.
-
-Les indicateurs géométriques concordent pourtant exactement :
-
-\[
-\overline{D_J}=0.197552
-\]
-
-\[
-D_{J,\max}=0.478854
-\]
-
-\[
-C_{\mathcal T}=91
-\]
-
-Cette différence de 2.7 points de pourcentage n'est pas réconciliée dans la présente version.
-
-Les deux résultats ne doivent pas être fusionnés ni moyennés. Il faut comparer les versions des scripts, la construction du paysage NK, les données initiales et le calcul effectif des taux avant de retenir une valeur de référence unique.
-
-### 5.4 — Protocole de seuil \(\theta_A\)
-
-Le seuil \(\theta_A\) est traité comme un paramètre explicite du modèle.
-
-Un premier balayage exploratoire a été effectué sur 20 000 tirages :
-
-\[
-J\sim\mathcal U([-1,1]^3)
-\]
-
-pour la représentation à trois sites par les trois coefficients indépendants d'une matrice symétrique à diagonale nulle.
-
-Cette première exploration utilisait une grille grossière et ne comportait pas de barres d'erreur.
-
-Elle suggérait une dépendance des résultats de franchissement du seuil à l'intensité du transport sur une seule étape.
-
-Ce résultat reste exploratoire. Il devra être reproduit avec :
-
-- une grille de seuils publiée intégralement ;
-- une grille raffinée ;
-- plusieurs graines aléatoires ;
-- des intervalles de confiance ;
-- une distinction explicite entre les franchissements au cours d'une trajectoire et les désaccords entre deux masques finaux.
-
-Aucun seuil de référence ne doit être calibré a posteriori sur un maximum empirique sans justification indépendante.
-
----
-
-## 6. Hypothèses de recherche
-
-Les hypothèses sont formulées comme des propositions falsifiables. Leur état est distingué des observations numériques déjà obtenues.
-
-### H1 — Non-commutativité et géométrie discrète
-
-Le transport symétrique de la fibre produit une non-commutativité sur certaines faces élémentaires de l'hypercube.
-
-La structure spectrale linéarisée, notée \(M_{\mathrm{gelé}}\), pourrait également dépendre de la classe de configuration.
-
-**État :** non-commutativité mesurée dans les audits \(N=3\) et \(N=6\). La dépendance spectrale, la relation avec la parité et la portée générale de l'hypothèse restent à tester.
-
-### H2 — Mémoire métrique et accessibilité
-
-La dissipation peut réduire la distance entre deux fibres issues de chemins distincts.
-
-La règle d'accessibilité actuelle étant une fonction déterministe et seuillée de \(J\), une divergence de masque ne peut cependant pas persister asymptotiquement lorsque \(D_J\to0\) si les deux fibres restent bornées et si les marges au seuil sont uniformément positives.
-
-L'hypothèse doit donc être séparée en deux propositions :
-
-- **H2a — Accessibilité transitoire :** une différence d'accessibilité peut persister temporairement lorsque les deux fibres sont distinctes, notamment lorsque certains scores \(A_k(J)\) sont proches du seuil.
-- **H2b — Accessibilité avec mémoire propre :** une différence d'accessibilité peut subsister après convergence géométrique uniquement si une variable dépendante de l'histoire, une règle d'hystérésis ou un état interne supplémentaire est introduit.
-
-**État :** non testé par les audits de non-commutativité présentés ici. La dynamique avec dissipation et le suivi temporel de \(D_J(t)\), \(D_{\mathcal T}(t)\) et des marges restent à réaliser.
-
-### H3 — Organisation latente et reconstruction LSTM
-
-Le LSTM (M4) pourrait reconstruire la fibre latente \(J_t\) et prédire les changements d'accessibilité à partir de la séquence des configurations.
-
-La comparaison doit être réalisée contre M1, M2 et M3, sur des trajectoires indépendantes de celles utilisées pour l'entraînement.
-
-**État :** à tester. Aucune performance d'inférence ni supériorité du LSTM n'est revendiquée à ce stade.
-
-### H4 — Invariance transversale au paysage NK
-
-Les propriétés géométriques du transport pourraient rester invariantes entre différentes réalisations du paysage natif \(F_{\mathrm{NK}}\), lorsque les conditions initiales et les règles de transport sont identiques.
-
-**État :** invariance observée dans l'audit statique multi-graines \(N=6\), conformément à la séparation actuelle entre `mutate_postflip` et le calcul de la fitness NK. La généralisation aux propriétés spectrales et à la dynamique jointe reste à tester.
-
----
-
-## 7. Contrôles et falsification
-
-La validation du modèle repose sur cinq contrôles.
-
-### 1. Contrôle de transport intégrable
-
-Un contrôle candidat remplace la règle de transport symétrique par :
-
-\[
-\Psi_{kj}^{\mathrm{int}}(X')
-=
-s_k's_j'
-\]
-
-où les spins sont évalués sur l'état post-flip.
-
-La mise à jour correspondante est :
-
-\[
-J'_{kj}=J_{kj}+\eta\Psi_{kj}^{\mathrm{int}}(X')
-\]
-
-avec symétrisation de l'arête.
-
-Le contrôle vise à construire un transport dont les compositions associées à deux flips distincts commutent :
-
-\[
-U_m^{\mathrm{int}}\circ U_k^{\mathrm{int}}
-=
-U_k^{\mathrm{int}}\circ U_m^{\mathrm{int}}
-\]
-
-L'écart final attendu est :
-
-\[
-\left\|
-J_{k\rightarrow m}^{\mathrm{int}}
--
-J_{m\rightarrow k}^{\mathrm{int}}
-\right\|_F=0
-\]
-
-Cette égalité ne signifie pas que chaque mise à jour individuelle de \(J\) est nulle. Elle signifie que le résultat final ne dépend pas de l'ordre des deux transports.
-
-L'intégrabilité de ce contrôle doit être vérifiée par des tests unitaires avant son utilisation comme référence expérimentale.
-
-### 2. Mélange de l'ordre temporel
-
-Les séquences historiques sont permutées afin de déterminer si les modèles d'inférence exploitent l'ordre temporel des observations plutôt qu'une simple distribution des états.
-
-La comparaison doit conserver les mêmes ensembles d'entraînement et de test.
-
-### 3. Contrôle de parité
-
-Le transport symétrique est examiné sous la transformation :
-
-\[
-X\rightarrow-X
-\]
-
-Le protocole compare les observables, les spectres et les commutateurs entre les deux configurations, en explicitant la transformation appliquée à \(J\) et les conditions initiales.
-
-### 4. Contrôle de seuil
-
-Le seuil dur est comparé à une sigmoïde lissée :
-
-\[
-a_k^{(\delta)}(J)
-=
-\frac{1}
-{1+\exp\left[-(A_k(J)-\theta_A)/\delta\right]}
-\]
-
-Le paramètre \(\delta\) contrôle la largeur de la zone de transition.
-
-L'analyse doit publier les résultats en fonction de \(\theta_A\) et de \(\delta\), avec intervalles d'incertitude et plusieurs graines.
-
-### 5. Contrôle des fuites d'information
-
-Pour l'inférence de \(J_t\) :
-
-- les séquences de test doivent être indépendantes des séquences d'entraînement ;
-- les paysages NK de test doivent être séparés de ceux utilisés pour l'entraînement lorsque la généralisation aux paysages est étudiée ;
-- les fenêtres provenant d'une même trajectoire ne doivent pas être réparties aléatoirement entre entraînement et test ;
-- \(J_t\), lorsqu'il constitue la cible supervisée, ne doit pas être fourni comme variable d'entrée au modèle.
-
-Les performances doivent être rapportées séparément pour la reconstruction de \(J_t\), la prédiction des taux et la prédiction des masques d'accessibilité.
-
----
-
-## 8. Rapport conceptuel avec l'intégrale de chemin
-
-Le projet établit un rapprochement structurel avec les formulations par chemins : une évolution peut être étudiée à partir de l'ensemble des trajectoires admissibles et des poids associés.
-
-Une écriture formelle possible est :
-
-\[
-\mathcal{Z}_{\mathrm{chemins}}
-=
-\sum_{\text{chemins}}
-e^{-S_{\mathrm{eff}}(\text{chemin})}
-\]
-
-où \(S_{\mathrm{eff}}\) représenterait une action effective dépendant de la structure du réseau et de l'historique des transports sur la fibre.
-
-Cette écriture est utilisée comme analogie de somme de poids sur des trajectoires. L'action \(S_{\mathrm{eff}}\) n'est pas encore dérivée à partir du processus stochastique défini dans ce projet.
-
-Elle ne constitue pas une amplitude de Feynman en temps réel et ne postule aucune équivalence physique avec la mécanique quantique.
-
-Le rapprochement est strictement structurel : le chemin parcouru peut modifier la fibre et, par conséquent, les possibilités ultérieures du système.
-
----
-
-## 9. Organisation du dépôt
-
-L'arborescence ci-dessous reprend uniquement les chemins établis par les fichiers sources et les instructions d'importation effectivement transmis.
-
-```text
-NK-LSTM-PATH/
-│
-├── README.md
-│
-├── src/
-│   ├── fiber_bundle.py
-│   └── trajectories.py
-│
-└── tests/
-    └── test_trajectories.py
+Ce document constitue une base de continuité scientifique et documentaire. Il doit être confronté aux fichiers originaux avant d'être considéré comme le README de référence du projet.
