@@ -4,21 +4,26 @@
 # AUDIT MONTE CARLO INDUSTRIEL DE LA VALIDATION STATISTIQUE V13.1
 # ==============================================================================
 #
-# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 2)
+# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 3)
 # Référence normative  : plasticity_v13_1.__version__ == "13.1"
 #
 # CORRECTIONS INTÉGRÉES DANS CETTE RÉVISION :
-# (A) Verdict de fin d'audit fondé sur les résultats observés
-#     (OK / insuffisances / erreurs / violations de contrat) et non
-#     plus déclaré inconditionnellement.
-# (B) Distinction formelle du statut INVALID_CONTRACT (violation de
-#     l'interface V13.1) vis-à-vis d'EXECUTION_ERROR (exception runtime).
-# (C) Contrôle d'insuffisance de paires complètes ajusté par métrique
-#     (raw_mean_difference : >= 1 ; cohen_dz : >= 2), sous réserve du
-#     minimum effectivement exigé par V13.1.
-# (D) Rapport stratifié par métrique pour le biais, le RMSE, la couverture
-#     et la largeur d'IC. Aucune agrégation inter-métriques de grandeurs
-#     non commensurables n'est plus effectuée.
+# (A) Verdict de fin d'audit fondé sur les résultats observés (OK,
+#     insuffisances, erreurs, violations de contrat) ET sur la
+#     disponibilité effective des intervalles de confiance.
+# (B) Statut INVALID_CONTRACT distinct du statut EXECUTION_ERROR,
+#     propagé depuis prepare_paired_data() et validate_manipulation().
+# (C) Seuil d'insuffisance unifié à DEUX paires complètes pour les deux
+#     métriques, conformément au contrat opérationnel de V13.1
+#     (`if len(paired) < 2: raise ValueError(...)`).
+# (D) Rapport inférentiel stratifié par métrique ; aucune agrégation
+#     inter-métriques de biais / RMSE / largeur d'IC.
+# (E) Verdict final intégrant les erreurs et violations de contrat
+#     observées lors de l'audit de stabilité conditionnelle.
+# (F) Validation sémantique approfondie du schéma V13.1 :
+#     effect_metric cohérent, effect_value numérique, ci_available
+#     strictement booléen, bornes d'IC finies et ordonnées,
+#     n_bootstrap_valid <= n_bootstrap_requested, etc.
 # ==============================================================================
 
 from __future__ import annotations
@@ -26,7 +31,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import enum
-import json
 import math
 import sys
 import time
@@ -46,7 +50,6 @@ from typing import (
 import numpy as np
 import pandas as pd
 
-# Tentative d'importation stricte du module sous audit
 try:
     import plasticity_v13_1 as v13
 except ImportError as exc:
@@ -90,16 +93,13 @@ MIN_EFFECT_BY_METRIC: Final[Mapping[str, float]] = {
     "cohen_dz": 0.5,
 }
 
-# (Correction C) Nombre minimal de paires complètes exigé par métrique
-# pour que l'audit tente l'appel à validate_manipulation().
-# - raw_mean_difference : 1 paire suffit pour calculer une moyenne.
-# - cohen_dz            : 2 paires minimum pour estimer une variance
-#                         appariée non dégénérée (ddof=1).
-# Ce pré-contrôle est un garde-fou de l'audit. Si V13.1 exige davantage,
-# l'appel échouera en EXECUTION_ERROR et la cellule sera reclassée lors
-# d'une révision ultérieure.
+# (Correction C) Seuil opérationnel de paires complètes imposé par V13.1.
+# Vérifié dans plasticity_v13_1.validate_manipulation() :
+#     if len(paired) < 2:
+#         raise ValueError("Au moins deux participants complets sont nécessaires...")
+# Ce seuil est homogène pour les deux métriques d'effet.
 MIN_COMPLETE_PAIRS_BY_METRIC: Final[Mapping[str, int]] = {
-    "raw_mean_difference": 1,
+    "raw_mean_difference": 2,
     "cohen_dz": 2,
 }
 
@@ -135,7 +135,6 @@ class SimulationStatus(str, enum.Enum):
 
 
 class DistributionFamily(str, enum.Enum):
-    """Énumération stricte des familles distributionnelles auditées."""
     NORMAL = "normal"
     SKEWED = "skewed"
     HEAVY_TAIL = "heavy_tail"
@@ -145,16 +144,12 @@ class DistributionFamily(str, enum.Enum):
 
 
 class MetricName(str, enum.Enum):
-    """Énumération des métriques d'effet."""
     RAW_MEAN_DIFFERENCE = "raw_mean_difference"
     COHEN_DZ = "cohen_dz"
 
 
-# (Correction B) Exception dédiée aux violations formelles du contrat V13.1.
-# Elle ne doit PAS être confondue avec les exceptions runtime génériques
-# (ValueError, ZeroDivisionError, etc.) qui signalent un échec d'exécution.
 class V13ContractViolation(RuntimeError):
-    """Levée lorsque la sortie de V13.1 ne respecte pas le contrat formel."""
+    """Levée lorsque la sortie de V13.1 viole le contrat formel attendu."""
     pass
 
 
@@ -354,7 +349,7 @@ def get_metric_threshold(metric: str) -> float:
 
 
 def get_min_complete_pairs(metric: str) -> int:
-    """(Correction C) Renvoie le seuil d'insuffisance propre à la métrique."""
+    """(Correction C) Renvoie le seuil de paires imposé par V13.1."""
     if metric not in MIN_COMPLETE_PAIRS_BY_METRIC:
         raise ValueError(
             f"Métrique non répertoriée dans MIN_COMPLETE_PAIRS_BY_METRIC : {metric!r}."
@@ -385,10 +380,23 @@ def validate_v13_runtime_environment() -> None:
         )
 
 
-def validate_v13_result_schema(result: Mapping[str, Any]) -> None:
+def validate_v13_result_schema(
+    result: Mapping[str, Any],
+    expected_metric: Optional[str] = None,
+) -> None:
     """
-    (Correction B) Lève désormais V13ContractViolation, distincte des
-    exceptions runtime génériques, afin de classer formellement la sortie.
+    (Correction F) Validation structurelle ET sémantique du dictionnaire
+    retourné par validate_manipulation().
+
+    Contrôles effectués :
+      - présence de toutes les clés REQUIRED_RESULT_KEYS ;
+      - cohérence de `effect_metric` avec la métrique demandée ;
+      - `effect_value` numérique (None toléré comme NaN) ;
+      - `ci_available` strictement booléen (tolérance 0/1) ;
+      - si `ci_available` : bornes finies, ordonnées et `effect_value` fini ;
+      - `n_bootstrap_valid` entre 0 et `n_bootstrap_requested` inclus.
+
+    Toute violation lève V13ContractViolation, distincte d'une erreur runtime.
     """
     if not isinstance(result, (dict, Mapping)):
         raise V13ContractViolation(
@@ -403,6 +411,91 @@ def validate_v13_result_schema(result: Mapping[str, Any]) -> None:
             f"[SCHEMA_ERROR] Sortie V13.1 incomplète par rapport au contrat formel. "
             f"Clés obligatoires manquantes : {sorted(missing_keys)}"
         )
+
+    # 1. Cohérence effect_metric
+    if expected_metric is not None:
+        reported_metric = result.get("effect_metric")
+        if reported_metric != expected_metric:
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] effect_metric incohérent : attendu "
+                f"{expected_metric!r}, reçu {reported_metric!r}."
+            )
+
+    # 2. effect_value numérique (None toléré comme NaN pour estimand indéfini)
+    raw_effect = result.get("effect_value")
+    if raw_effect is None:
+        effect_value = float("nan")
+    else:
+        try:
+            effect_value = float(raw_effect)
+        except (TypeError, ValueError):
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] effect_value non numérique : "
+                f"{raw_effect!r} ({type(raw_effect).__name__})."
+            )
+
+    # 3. ci_available strictement booléen (tolérance 0/1 pour sérialisation)
+    raw_ci_avail = result.get("ci_available")
+    if isinstance(raw_ci_avail, (bool, np.bool_)):
+        ci_available = bool(raw_ci_avail)
+    elif raw_ci_avail in (0, 1):
+        ci_available = bool(raw_ci_avail)
+    else:
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] ci_available doit être booléen : reçu "
+            f"{raw_ci_avail!r} ({type(raw_ci_avail).__name__})."
+        )
+
+    # 4. Cohérence des bornes lorsque le CI est déclaré disponible
+    if ci_available:
+        try:
+            low = float(result.get("ci_low"))
+            high = float(result.get("ci_high"))
+        except (TypeError, ValueError):
+            raise V13ContractViolation(
+                "[SCHEMA_ERROR] ci_available=True mais ci_low/ci_high non numériques."
+            )
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] ci_available=True mais bornes non finies : "
+                f"low={low!r}, high={high!r}."
+            )
+        if low > high:
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] Bornes d'IC incohérentes : "
+                f"ci_low={low!r} > ci_high={high!r}."
+            )
+        if not math.isfinite(effect_value):
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] ci_available=True mais effect_value non fini : "
+                f"{effect_value!r}."
+            )
+
+    # 5. Cohérence n_bootstrap_requested >= n_bootstrap_valid >= 0
+    raw_req = result.get("n_bootstrap_requested")
+    raw_val = result.get("n_bootstrap_valid")
+    try:
+        n_req = float(raw_req)
+    except (TypeError, ValueError):
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] n_bootstrap_requested non numérique : {raw_req!r}."
+        )
+    try:
+        n_val = float(raw_val)
+    except (TypeError, ValueError):
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] n_bootstrap_valid non numérique : {raw_val!r}."
+        )
+    if math.isfinite(n_req) and math.isfinite(n_val):
+        if n_val < 0.0:
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] n_bootstrap_valid négatif : {n_val!r}."
+            )
+        if n_val > n_req:
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] n_bootstrap_valid ({n_val!r}) > "
+                f"n_bootstrap_requested ({n_req!r})."
+            )
 
 
 # ==============================================================================
@@ -517,17 +610,16 @@ def construct_paired_long_dataframe(
 
 
 # ==============================================================================
-# EXÉCUTION DE LA PRÉPARATION DES DONNÉES V13.1
+# PRÉPARATION DES DONNÉES V13.1
 # ==============================================================================
 
 def execute_v13_data_preparation_step(
     df: pd.DataFrame,
 ) -> Tuple[str, Optional[str], Optional[str], Optional[pd.DataFrame], Dict[str, Any]]:
     """
-    (Correction B) Le statut retourné est désormais l'un de :
-        "ok" | "error" | "contract_violation"
-    Les violations de forme (tuple mal structuré, types incorrects) sont
-    classées "contract_violation" et non plus "error".
+    Statut de retour : "ok" | "error" | "contract_violation".
+    Les malformations structurelles de prepare_paired_data() sont classées
+    "contract_violation" et non "error".
     """
     try:
         raw_prep_output = v13.prepare_paired_data(
@@ -669,7 +761,6 @@ def run_single_simulation_cell(
             "squared_error": float("nan"),
         }
 
-        # (Correction B) Violation de contrat remontée par prepare_paired_data
         if prep_status == "contract_violation":
             evaluated_rows.append(
                 SimulationResultRow(
@@ -692,7 +783,7 @@ def run_single_simulation_cell(
             )
             continue
 
-        # (Correction C) Seuil d'insuffisance propre à la métrique
+        # (Correction C) Seuil opérationnel = 2 paires pour les deux métriques
         if n_complete_participants < float(min_pairs):
             evaluated_rows.append(
                 SimulationResultRow(
@@ -700,7 +791,8 @@ def run_single_simulation_cell(
                     error_type="InsufficientCompletePairs",
                     error_message=(
                         f"Paires complètes insuffisantes pour {metric_name} : "
-                        f"{int(n_complete_participants)} observée(s), {min_pairs} requise(s)."
+                        f"{int(n_complete_participants)} observée(s), {min_pairs} requise(s) "
+                        f"(contrat V13.1)."
                     ),
                     **base_record_kwargs,
                 )
@@ -723,8 +815,7 @@ def run_single_simulation_cell(
                 seed=bootstrap_seed,
             )
 
-            # (Correction B) Peut lever V13ContractViolation
-            validate_v13_result_schema(v13_result)
+            validate_v13_result_schema(v13_result, expected_metric=metric_name)
 
             point_est = safe_float(v13_result.get("effect_value"))
             ci_low_val = safe_float(v13_result.get("ci_low"))
@@ -779,7 +870,6 @@ def run_single_simulation_cell(
             )
 
         except V13ContractViolation as exc:
-            # (Correction B) Classification formelle distincte
             evaluated_rows.append(
                 SimulationResultRow(
                     status=SimulationStatus.INVALID_CONTRACT.value,
@@ -912,10 +1002,6 @@ def compute_protocol_workload(
 # ==============================================================================
 
 def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    (Correction B) Le résumé distingue désormais explicitement :
-        n_status_ok / n_insufficient_data / n_errors / n_invalid_contract.
-    """
     group_dimensions = ["family", "n", "target_dz", "missingness", "metric"]
     summary_records: List[Dict[str, Any]] = []
 
@@ -1083,7 +1169,6 @@ def execute_conditional_stability_audit(
                         base_seed, 9000, scenario.scenario_index, d_idx, metric_idx, b_idx,
                     )
 
-                    # Cas 1 : violation de contrat en amont (prepare_paired_data)
                     if prep_status == "contract_violation":
                         cell_contract_count += 1
                         arr_point.append(float("nan"))
@@ -1124,7 +1209,6 @@ def execute_conditional_stability_audit(
                         )
                         continue
 
-                    # Cas 2 : erreur de préparation générique
                     if prep_status != "ok":
                         cell_errors_count += 1
                         arr_point.append(float("nan"))
@@ -1165,7 +1249,6 @@ def execute_conditional_stability_audit(
                         )
                         continue
 
-                    # Cas 3 : insuffisance (seuil dépendant de la métrique)
                     if n_complete_val < float(min_pairs):
                         cell_insufficient_count += 1
                         arr_point.append(float("nan"))
@@ -1203,13 +1286,13 @@ def execute_conditional_stability_audit(
                                 error_type="InsufficientCompletePairs",
                                 error_message=(
                                     f"Paires complètes insuffisantes pour {metric_name} : "
-                                    f"{int(n_complete_val)} observée(s), {min_pairs} requise(s)."
+                                    f"{int(n_complete_val)} observée(s), {min_pairs} requise(s) "
+                                    f"(contrat V13.1)."
                                 ),
                             )
                         )
                         continue
 
-                    # Cas 4 : appel nominal V13.1
                     try:
                         v13_res = v13.validate_manipulation(
                             df=df_fixed,
@@ -1226,7 +1309,7 @@ def execute_conditional_stability_audit(
                             seed=b_seed,
                         )
 
-                        validate_v13_result_schema(v13_res)
+                        validate_v13_result_schema(v13_res, expected_metric=metric_name)
 
                         pt_val = safe_float(v13_res.get("effect_value"))
                         low_val = safe_float(v13_res.get("ci_low"))
@@ -1485,14 +1568,10 @@ def summarize_stability_across_datasets(dataset_summary_df: pd.DataFrame) -> pd.
 
 
 # ==============================================================================
-# RAPPORT : SECTION 5 OPÉRATIONNELLE + SECTION 6 PAR MÉTRIQUE (Correction D)
+# RAPPORT : SECTION 5 OPÉRATIONNELLE + SECTION 6 PAR MÉTRIQUE
 # ==============================================================================
 
 def _compute_metric_block(details_df: pd.DataFrame, metric: str) -> Dict[str, Any]:
-    """
-    Calcule les statistiques inférentielles pour UNE métrique. Aucune
-    agrégation entre métriques n'est effectuée dans ce bloc.
-    """
     subset = details_df.loc[details_df["metric"] == metric]
     n_total = len(subset)
     n_defined = int(subset["estimand_defined"].eq(True).sum())
@@ -1586,7 +1665,7 @@ def generate_comprehensive_audit_report(
     p(f"Niveau nominal de confiance (1 - a) : {format_iso_ca_pct(CI_LEVEL, 1)}")
     p(f"Politique de gestion des NaN        : {NAN_POLICY}")
     p(f"Minimum valide par condition        : {MIN_VALID_PER_CONDITION}")
-    p("Seuils d'insuffisance (paires complètes minimales) :")
+    p("Seuils d'insuffisance (paires complètes minimales, contrat V13.1) :")
     for m_name, m_pairs in MIN_COMPLETE_PAIRS_BY_METRIC.items():
         p(f"  - {m_name:<28} : {m_pairs}")
     p()
@@ -1617,8 +1696,6 @@ def generate_comprehensive_audit_report(
     p(f"TOTAL GLOBAL DE RÉÉCHANTILLONNAGES    : {format_iso_ca_int(workload.aggregate_bootstrap_resamples)}")
     p()
 
-    # (Correction D) Section 5 : uniquement des comptes opérationnels,
-    # aucune grandeur non commensurable (bias, RMSE) n'est agrégée ici.
     p("5. BILAN OPÉRATIONNEL GLOBAL (TOUTES MÉTRIQUES CONFONDUES)")
     separator("-")
     if len(details_df) == 0:
@@ -1631,11 +1708,16 @@ def generate_comprehensive_audit_report(
         n_status_errors = int(details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
         n_status_contract = int(details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum())
         n_estimand_def = int(details_df["estimand_defined"].sum())
-        n_ci_available = int(details_df["ci_available"].fillna(False).astype(bool).sum())
+
+        mask_ok = details_df["status"].eq(SimulationStatus.OK.value)
+        mask_ci = details_df["ci_available"].fillna(False).astype(bool)
+        n_ci_available = int((mask_ok & mask_ci).sum())
 
         p(f"Cellules d'évaluation exécutées      : {format_iso_ca_int(n_obs_total)}")
         p(f"Résultats V13.1 nominaux valides      : {format_iso_ca_int(n_status_ok)} "
           f"({format_iso_ca_pct(n_status_ok / n_obs_total)})")
+        p(f"  dont IC effectivement disponibles   : {format_iso_ca_int(n_ci_available)} "
+          f"({format_iso_ca_pct(n_ci_available / n_status_ok if n_status_ok else 0)})")
         p(f"Exclusions données insuffisantes      : {format_iso_ca_int(n_status_insufficient)} "
           f"({format_iso_ca_pct(n_status_insufficient / n_obs_total)})")
         p(f"Erreurs d'exécution                   : {format_iso_ca_int(n_status_errors)} "
@@ -1643,11 +1725,8 @@ def generate_comprehensive_audit_report(
         p(f"Violations de contrat                 : {format_iso_ca_int(n_status_contract)} "
           f"({format_iso_ca_pct(n_status_contract / n_obs_total)})")
         p(f"Nombre d'estimands théoriques définis : {format_iso_ca_int(n_estimand_def)}")
-        p(f"Intervalles de confiance disponibles  : {format_iso_ca_int(n_ci_available)} "
-          f"({format_iso_ca_pct(n_ci_available / n_estimand_def if n_estimand_def else 0)})")
         p()
 
-    # (Correction D) Section 6 : rapport par métrique, sans mélange d'échelles.
     p("6. PERFORMANCES INFÉRENTIELLES STRATIFIÉES PAR MÉTRIQUE")
     separator("-")
     p("Le biais, le RMSE et la largeur d'IC ne sont pas agrégeables")
@@ -1899,70 +1978,134 @@ def validate_input_parameters(args: argparse.Namespace) -> None:
 
 
 # ==============================================================================
-# VERDICT DE FIN D'AUDIT (Correction A)
+# VERDICT DE FIN D'AUDIT (Corrections A et E)
 # ==============================================================================
 
-def compute_audit_verdict(details_df: pd.DataFrame) -> Tuple[int, str]:
+def compute_audit_verdict(
+    details_df: pd.DataFrame,
+    stability_details_df: Optional[pd.DataFrame] = None,
+) -> Tuple[int, str]:
     """
-    (Correction A) Calcule un verdict fondé sur les résultats observés.
+    Verdict fondé sur les résultats Monte Carlo ET, si présents, sur ceux
+    de l'audit de stabilité conditionnelle.
 
-    Politique :
-      - Exit code 1 : campagne vide, aucune cellule OK, ou au moins une
-        violation de contrat détectée (défaillance de l'interface V13.1).
-      - Exit code 0 : campagne nominalement exécutable ; les erreurs
-        d'exécution et les insuffisances (attendues en stress-test) sont
-        signalées comme avertissements.
-
-    Cette fonction ne modifie rien et n'écrit aucun artéfact.
+    Hiérarchie :
+      - Exit 1 (ÉCHEC) :
+          * aucune cellule MC produite ;
+          * au moins une violation de contrat MC ;
+          * au moins une violation de contrat en stabilité ;
+          * aucune cellule MC au statut OK.
+      - Exit 0 (AVERTISSEMENTS) :
+          * erreurs d'exécution MC > 0 ;
+          * erreurs d'exécution stabilité > 0 ;
+          * aucun intervalle de confiance disponible parmi les OK MC ;
+          * aucun intervalle de confiance disponible parmi les OK stabilité
+            (uniquement si la stabilité a produit des lignes).
+      - Exit 0 (SUCCÈS) : sinon.
     """
     n_total = int(len(details_df))
     if n_total == 0:
-        return (1, "AUDIT ÉCHOUÉ : aucun résultat produit (DataFrame vide).")
+        return (1, "AUDIT ÉCHOUÉ : aucun résultat Monte Carlo produit.")
 
     n_ok = int(details_df["status"].eq(SimulationStatus.OK.value).sum())
     n_insufficient = int(details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum())
     n_errors = int(details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
     n_contract = int(details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum())
 
+    mask_ok = details_df["status"].eq(SimulationStatus.OK.value)
+    mask_ci = details_df["ci_available"].fillna(False).astype(bool)
+    n_ci_available = int((mask_ok & mask_ci).sum())
+
+    n_stab_total = 0
+    n_stab_ok = 0
+    n_stab_insufficient = 0
+    n_stab_errors = 0
+    n_stab_contract = 0
+    n_stab_ci = 0
+    if stability_details_df is not None and len(stability_details_df) > 0:
+        n_stab_total = int(len(stability_details_df))
+        n_stab_ok = int(stability_details_df["status"].eq(SimulationStatus.OK.value).sum())
+        n_stab_insufficient = int(
+            stability_details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum()
+        )
+        n_stab_errors = int(
+            stability_details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum()
+        )
+        n_stab_contract = int(
+            stability_details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum()
+        )
+        mask_ok_s = stability_details_df["status"].eq(SimulationStatus.OK.value)
+        mask_ci_s = stability_details_df["ci_available"].fillna(False).astype(bool)
+        n_stab_ci = int((mask_ok_s & mask_ci_s).sum())
+
     if n_contract > 0:
         return (
             1,
             (
                 f"AUDIT ÉCHOUÉ : {format_iso_ca_int(n_contract)} violation(s) de contrat "
-                f"détectée(s) sur {format_iso_ca_int(n_total)} cellules. "
+                f"Monte Carlo détectée(s) sur {format_iso_ca_int(n_total)} cellules. "
                 "L'interface V13.1 ne respecte pas le contrat formel attendu."
             ),
         )
-
+    if n_stab_contract > 0:
+        return (
+            1,
+            (
+                f"AUDIT ÉCHOUÉ : {format_iso_ca_int(n_stab_contract)} violation(s) de "
+                f"contrat détectée(s) lors de l'audit de stabilité. "
+                "L'interface V13.1 ne respecte pas le contrat formel attendu."
+            ),
+        )
     if n_ok == 0:
         return (
             1,
             (
                 f"AUDIT ÉCHOUÉ : aucun résultat nominalement valide sur "
-                f"{format_iso_ca_int(n_total)} cellules "
+                f"{format_iso_ca_int(n_total)} cellules Monte Carlo "
                 f"({format_iso_ca_int(n_errors)} erreur(s), "
                 f"{format_iso_ca_int(n_insufficient)} insuffisance(s))."
             ),
         )
 
+    warnings: List[str] = []
     if n_errors > 0:
+        warnings.append(f"{format_iso_ca_int(n_errors)} erreur(s) d'exécution Monte Carlo")
+    if n_stab_errors > 0:
+        warnings.append(f"{format_iso_ca_int(n_stab_errors)} erreur(s) d'exécution en stabilité")
+    if n_ci_available == 0:
+        warnings.append("aucun intervalle de confiance disponible parmi les résultats Monte Carlo nominaux")
+    if n_stab_total > 0 and n_stab_ok == 0:
+        warnings.append("aucun résultat nominal en stabilité")
+    if n_stab_total > 0 and n_stab_ci == 0:
+        warnings.append("aucun intervalle de confiance disponible parmi les résultats de stabilité")
+
+    base_parts = [
+        f"{format_iso_ca_int(n_ok)} succès Monte Carlo",
+        f"dont {format_iso_ca_int(n_ci_available)} avec IC",
+        f"{format_iso_ca_int(n_insufficient)} insuffisance(s) Monte Carlo",
+    ]
+    if n_stab_total > 0:
+        base_parts.append(
+            f"{format_iso_ca_int(n_stab_ok)} succès stabilité "
+            f"(dont {format_iso_ca_int(n_stab_ci)} avec IC)"
+        )
+        base_parts.append(f"{format_iso_ca_int(n_stab_insufficient)} insuffisance(s) stabilité")
+
+    if warnings:
         return (
             0,
-            (
-                f"AUDIT ACHEVÉ AVEC AVERTISSEMENTS : {format_iso_ca_int(n_ok)} succès, "
-                f"{format_iso_ca_int(n_errors)} erreur(s) d'exécution, "
-                f"{format_iso_ca_int(n_insufficient)} insuffisance(s) attendue(s), "
-                f"0 violation de contrat."
-            ),
+            "AUDIT ACHEVÉ AVEC AVERTISSEMENTS : "
+            + ", ".join(base_parts)
+            + ". Points d'attention : "
+            + " | ".join(warnings)
+            + ".",
         )
 
     return (
         0,
-        (
-            f"AUDIT ACHEVÉ AVEC SUCCÈS : {format_iso_ca_int(n_ok)} succès, "
-            f"{format_iso_ca_int(n_insufficient)} insuffisance(s) attendue(s), "
-            f"0 erreur, 0 violation de contrat."
-        ),
+        "AUDIT ACHEVÉ AVEC SUCCÈS : "
+        + ", ".join(base_parts)
+        + ", 0 erreur, 0 violation de contrat.",
     )
 
 
@@ -2052,8 +2195,10 @@ def main() -> int:
             write_detailed_csv=not args.no_details,
         )
 
-        # (Correction A) Verdict fondé sur les résultats observés
-        exit_code, verdict_message = compute_audit_verdict(details_df)
+        # (Corrections A et E) Verdict fondé sur MC + stabilité
+        exit_code, verdict_message = compute_audit_verdict(
+            details_df, stability_details_df,
+        )
 
         sys.stdout.write("\n" + "=" * 80 + "\n")
         sys.stdout.write(verdict_message + "\n")
