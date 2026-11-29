@@ -1,4 +1,4 @@
-# audit_monte_carlo.py
+# audit_monte_carlo2.py
 #
 # ==============================================================================
 # AUDIT MONTE CARLO INDUSTRIEL DE LA VALIDATION STATISTIQUE V13.1
@@ -344,10 +344,19 @@ def safe_bool(value: Any) -> Optional[bool]:
     """Convertit avec rigueur une valeur scalaire en booléen strict."""
     if value is None or safe_is_nan(value):
         return None
-    try:
+    if isinstance(value, (bool, np.bool_)):
         return bool(value)
-    except (TypeError, ValueError):
-        return None
+    if isinstance(value, (int, float, np.number)):
+        if math.isnan(float(value)):
+            return None
+        return bool(value != 0)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "oui"}:
+            return True
+        if low in {"false", "0", "no", "non"}:
+            return False
+    return None
 
 
 def format_iso_ca_float(value: Any, digits: int = 6) -> str:
@@ -388,7 +397,7 @@ def generate_deterministic_seed(base_seed: int, *entropy_components: int) -> int
     for component in entropy_components:
         state = (
             state * 1664525
-            + int(component) * 1013904223
+            + (int(component) & 0xFFFFFFFF) * 1013904223
             + 374761393
         ) & 0xFFFFFFFF
     return int(state)
@@ -493,8 +502,6 @@ def generate_ground_truth_differences(
     # 2. Famille Asymétrique forte (Skewed : Exponentielle centrée)
     elif family == "skewed":
         true_sd = 1.0
-        # Exp(1) a une espérance de 1 et un écart-type de 1.
-        # En soustrayant 1.0, on centre à 0 avec une variance unitaire et une asymétrie de 2.
         centered_noise = rng.exponential(scale=1.0, size=n) - 1.0
         differences = centered_noise + (target_dz * true_sd)
         true_raw_effect = float(target_dz * true_sd)
@@ -503,8 +510,6 @@ def generate_ground_truth_differences(
     # 3. Famille à queues lourdes (Heavy Tail : Student t, df=3 standardisée)
     elif family == "heavy_tail":
         true_sd = 1.0
-        # t(3) a une variance de df / (df - 2) = 3 / 1 = 3.
-        # On normalise par sqrt(3) pour garantir une variance théorique strictement unitaire.
         raw_t = rng.standard_t(df=3, size=n)
         centered_noise = raw_t / math.sqrt(3.0)
         differences = centered_noise + (target_dz * true_sd)
@@ -523,8 +528,6 @@ def generate_ground_truth_differences(
         signs = rng.choice(np.array([-1.0, 1.0]), size=n)
         centered_noise[is_outlier] = signs[is_outlier] * outlier_amplitude
 
-        # Variance théorique totale du mélange :
-        # Var(X) = (1 - p)*Var_base + p*A^2 = 0.98 * 0.5 + 0.02 * 25.0 = 0.49 + 0.50 = 0.99
         theoretical_variance = ((1.0 - p_outlier) * base_variance) + (p_outlier * (outlier_amplitude ** 2))
         true_sd = math.sqrt(theoretical_variance)
         differences = centered_noise + (target_dz * true_sd)
@@ -541,9 +544,6 @@ def generate_ground_truth_differences(
 
     # 6. Famille strictement constante (Constant : singularité numérique)
     elif family == "constant":
-        # Variance strictement nulle -> écart-type empirique et populationnel nuls.
-        # La différence moyenne brute est définie et égale à target_dz.
-        # Cohen dz est une forme indéterminée 0/0 -> mathématiquement non défini.
         differences = np.full(n, fill_value=float(target_dz), dtype=float)
         true_raw_effect = float(target_dz)
         true_dz = None
@@ -553,7 +553,6 @@ def generate_ground_truth_differences(
 
     differences_array = np.asarray(differences, dtype=np.float64)
 
-    # Validation d'intégrité numérique du vecteur généré
     if differences_array.shape != (n,):
         raise RuntimeError(
             f"Incohérence de forme dimensionnelle générée : "
@@ -582,10 +581,6 @@ def construct_paired_long_dataframe(
       - Colonnes : participant, plasticity, plasticity_index
       - Condition 'plasticity_control'   : contient les différences vraies
       - Condition 'plasticity_perturbed' : fixée strictement à 0.0
-
-    Ce schéma garantit que (control - perturbed) reconstitue exactement
-    le vecteur de différences simulé, tout en permettant à l'étape
-    prepare_paired_data() d'exécuter son algorithme d'appariement.
     """
     differences = np.asarray(differences, dtype=np.float64)
     n = len(differences)
@@ -605,12 +600,13 @@ def construct_paired_long_dataframe(
 
     df_combined = pd.concat([df_control, df_perturbed], ignore_index=True)
 
-    # Injection stochastique de valeurs manquantes (MCAR au niveau cellule)
     if missingness > 0.0:
         mask = rng.random(size=len(df_combined)) < missingness
         df_combined.loc[mask, "plasticity_index"] = np.nan
 
     return df_combined
+
+
 # ==============================================================================
 # PARTIE 2 / 4 : EXÉCUTION UNITAIRE DE SIMULATION & CONTRÔLE D'APPARIEMENT
 # ==============================================================================
@@ -620,16 +616,6 @@ def execute_v13_data_preparation_step(
 ) -> Tuple[str, Optional[str], Optional[str], Optional[pd.DataFrame], Dict[str, Any]]:
     """
     Appelle de manière isolée prepare_paired_data() de V13.1.
-    
-    Garantit le déballage strict du tuple :
-        paired_df, missing_report = v13.prepare_paired_data(...)
-        
-    Retourne :
-        - prep_status        : "ok" ou "error"
-        - prep_error_type   : Nom canonique de l'exception levée, le cas échéant
-        - prep_error_message: Trace textuelle de l'erreur
-        - paired_df         : DataFrame contenant les paires complètes nettoyées
-        - missing_report    : Dictionnaire de télémétrie d'attrition retourné par V13.1
     """
     try:
         raw_prep_output = v13.prepare_paired_data(
@@ -708,21 +694,7 @@ def run_single_simulation_cell(
 ) -> List[SimulationResultRow]:
     """
     Exécute une réplication de simulation complète pour un jeu de données généré.
-    
-    Architecture méthodologique :
-    1. Génération des données synthétiques sous la famille distributionnelle requise.
-    2. Injection MCAR contrôlée.
-    3. Exécution et audit de prepare_paired_data() :
-       - Contrôle du volume effectif de paires complètes (n_complete).
-       - Si n_complete < 2 : étiquetage formel comme 'insufficient_data'.
-         L'audit ne tente pas d'exécuter l'inférence bootstrap car un échantillon
-         apparié de taille inférieure à 2 interdit toute estimation de variance.
-    4. Exécution appariée stricte des deux métriques sur exactement le même jeu :
-       - raw_mean_difference
-       - cohen_dz
-    5. Validation intégrale du schéma de résultat V13.1.
     """
-    # Graine déterministe pour les distributions d'observations
     data_generation_seed = generate_deterministic_seed(
         base_seed,
         simulation_index,
@@ -737,7 +709,6 @@ def run_single_simulation_cell(
         rng=rng_data,
     )
 
-    # Graine déterministe orthogonale pour l'injection des valeurs manquantes
     missing_mask_seed = generate_deterministic_seed(
         base_seed,
         simulation_index,
@@ -751,7 +722,6 @@ def run_single_simulation_cell(
         rng=rng_missing,
     )
 
-    # Étape 1 : Appel formel et audit de prepare_paired_data()
     (
         prep_status,
         prep_err_type,
@@ -766,9 +736,7 @@ def run_single_simulation_cell(
 
     evaluated_rows: List[SimulationResultRow] = []
 
-    # Étape 2 : Évaluation des métriques d'effet requises
     for metric_index, metric_name in enumerate(EFFECT_METRICS):
-        # Résolution de la vérité terrain (Ground Truth Estimand)
         if metric_name == "raw_mean_difference":
             true_effect_val = true_raw_effect
         elif metric_name == "cohen_dz":
@@ -778,7 +746,6 @@ def run_single_simulation_cell(
 
         estimand_is_defined = math.isfinite(true_effect_val)
 
-        # Graine bootstrap unique dérivée par métrique
         bootstrap_seed = generate_deterministic_seed(
             base_seed,
             simulation_index,
@@ -787,7 +754,6 @@ def run_single_simulation_cell(
 
         threshold = get_metric_threshold(metric_name)
 
-        # Initialisation de base de l'enregistrement de télémétrie
         base_record_kwargs = {
             "protocol_version": PROTOCOL_VERSION,
             "v13_version": getattr(v13, "__version__", "UNKNOWN"),
@@ -820,7 +786,6 @@ def run_single_simulation_cell(
             "squared_error": float("nan"),
         }
 
-        # CAS PATHOLOGIQUE A : Échec interne de l'étape de préparation des données
         if prep_status != "ok":
             evaluated_rows.append(
                 SimulationResultRow(
@@ -832,7 +797,6 @@ def run_single_simulation_cell(
             )
             continue
 
-        # CAS METHODOLOGIQUE B : Volume de paires complètes insuffisant
         if n_complete_participants < 2.0:
             evaluated_rows.append(
                 SimulationResultRow(
@@ -847,7 +811,6 @@ def run_single_simulation_cell(
             )
             continue
 
-        # CAS NOMINAL C : Exécution de validate_manipulation()
         try:
             v13_result = v13.validate_manipulation(
                 df=df_raw,
@@ -864,13 +827,12 @@ def run_single_simulation_cell(
                 seed=bootstrap_seed,
             )
 
-            # Audit d'intégrité du schéma contractuel
             validate_v13_result_schema(v13_result)
 
             point_est = safe_float(v13_result.get("effect_value"))
             ci_low_val = safe_float(v13_result.get("ci_low"))
             ci_high_val = safe_float(v13_result.get("ci_high"))
-            ci_is_avail = bool(v13_result.get("ci_available", False))
+            ci_is_avail = bool(safe_bool(v13_result.get("ci_available")))
 
             if ci_is_avail and math.isfinite(ci_low_val) and math.isfinite(ci_high_val):
                 ci_width_val = ci_high_val - ci_low_val
@@ -885,7 +847,7 @@ def run_single_simulation_cell(
                 sq_err_val = float("nan")
 
             if estimand_is_defined:
-                empirical_cov = bool(
+                empirical_cov: Optional[bool] = bool(
                     ci_is_avail
                     and math.isfinite(ci_low_val)
                     and math.isfinite(ci_high_val)
@@ -1043,6 +1005,8 @@ def compute_protocol_workload(
         aggregate_validation_calls=mc_calls + stab_calls,
         aggregate_bootstrap_resamples=mc_resamples + stab_resamples,
     )
+
+
 # ==============================================================================
 # PARTIE 3 : AGRÉGATION MONTE CARLO & AUDIT DE STABILITÉ CONDITIONNELLE
 # ==============================================================================
@@ -1050,21 +1014,6 @@ def compute_protocol_workload(
 def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
     """
     Agrège les résultats fins de simulation au niveau de chaque cellule expérimentale.
-    
-    Règles statistiques et méthodologiques strictes :
-    1. Couverture inconditionnelle (unconditional coverage) :
-       Dénominateur = nombre de réplications où l'estimand théorique est défini.
-       Un intervalle indisponible (ci_available == False) ou non produit
-       (insufficient_data, error) est comptabilisé comme un ÉCHEC de couverture.
-    2. Couverture conditionnelle (conditional coverage) :
-       Dénominateur = nombre de réplications où un intervalle de confiance est
-       effectivement produit et fini. Évalue la calibration intrinsèque de l'IC.
-    3. Taux de validation (validation_rate) :
-       Calculé UNIQUEMENT sur les cas où l'estimand est mathématiquement défini
-       ET où l'exécution a réussi (status == "ok"). Pour la famille 'constant' en
-       cohen_dz, l'estimand n'étant pas défini, ce taux reste NaN.
-    4. Biais et RMSE :
-       Calculés exclusivement sur les réplications réussies et définies.
     """
     group_dimensions = [
         "family",
@@ -1094,7 +1043,6 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
         mask_ci_available = mask_status_ok & group["ci_available"].fillna(False).astype(bool)
         n_ci_available = int(mask_ci_available.sum())
 
-        # Couverture Inconditionnelle
         series_cov_uncond = group.loc[is_estimand_defined, "coverage"]
         cov_uncond_successes = int(series_cov_uncond.fillna(False).astype(bool).sum())
         cov_uncond_rate = (
@@ -1103,7 +1051,6 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
             else float("nan")
         )
 
-        # Couverture Conditionnelle
         series_cov_cond = group.loc[is_estimand_defined & mask_ci_available, "coverage"].dropna()
         cov_cond_successes = int(series_cov_cond.astype(bool).sum())
         cov_cond_denominator = len(series_cov_cond)
@@ -1113,18 +1060,14 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
             else float("nan")
         )
 
-        # Mesures ponctuelles, biais et erreurs quadratiques
         series_point = group.loc[is_estimand_defined & mask_status_ok, "point_estimate"].dropna()
         series_errors = group.loc[is_estimand_defined & mask_status_ok, "point_error"].dropna()
         series_sq_errors = group.loc[is_estimand_defined & mask_status_ok, "squared_error"].dropna()
         series_ci_widths = group.loc[mask_ci_available, "ci_width"].dropna()
         series_bootstrap_rates = group.loc[mask_status_ok, "bootstrap_valid_rate"].dropna()
         series_n_complete = group["n_complete_participants"].dropna()
-
-        # Décision de validation V13.1
         series_validated = group.loc[is_estimand_defined & mask_status_ok, "validated"].dropna()
 
-        # Calcul du RMSE garanti sans risque numérique
         if len(series_sq_errors) > 0:
             mean_sq_err = float(series_sq_errors.mean())
             rmse_val = math.sqrt(mean_sq_err) if mean_sq_err >= 0.0 else float("nan")
@@ -1189,17 +1132,6 @@ def execute_conditional_stability_audit(
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Exécute l'audit de stabilité conditionnelle.
-    
-    Objectif :
-    Pour chaque scénario factoriel, générer un ensemble de jeux de données fixes
-    (datasets), puis rééchantillonner plusieurs fois chaque jeu fixé en ne faisant
-    varier STRICTEMENT que la graine bootstrap.
-    
-    Propriétés testées :
-    1. Invariance stricte de l'estimation ponctuelle : l'écart-type intra-dataset
-       de effect_value doit être exactement 0.0 (déterminisme analytique).
-    2. Dispersion stochastique des bornes [ci_low, ci_high] et de ci_width.
-    3. Taux d'invalidation du bootstrap et résilience aux singularités d'échantillonnage.
     """
     stability_detail_rows: List[StabilityDetailRow] = []
     dataset_summary_rows: List[Dict[str, Any]] = []
@@ -1207,7 +1139,6 @@ def execute_conditional_stability_audit(
 
     for scenario in enumerate_experimental_scenarios():
         for d_idx in range(n_datasets):
-            # Génération d'un jeu de données synthétique invariant
             d_seed = generate_deterministic_seed(
                 base_seed,
                 7000,
@@ -1223,7 +1154,6 @@ def execute_conditional_stability_audit(
                 rng=rng_dataset,
             )
 
-            # Injection MCAR fixée
             d_missing_seed = generate_deterministic_seed(
                 base_seed,
                 8000,
@@ -1238,7 +1168,6 @@ def execute_conditional_stability_audit(
                 rng=rng_missing,
             )
 
-            # Étape de préparation des données isolée et auditée
             (
                 prep_status,
                 prep_err_type,
@@ -1260,7 +1189,6 @@ def execute_conditional_stability_audit(
                 estimand_defined = math.isfinite(true_effect)
                 threshold = get_metric_threshold(metric_name)
 
-                # Collecteurs synchronisés pour les calculs intra-dataset
                 arr_point: List[float] = []
                 arr_ci_low: List[float] = []
                 arr_ci_high: List[float] = []
@@ -1282,7 +1210,6 @@ def execute_conditional_stability_audit(
                         b_idx,
                     )
 
-                    # Branche A : Échec amont de préparation des données
                     if prep_status != "ok":
                         cell_errors_count += 1
                         arr_point.append(float("nan"))
@@ -1323,7 +1250,6 @@ def execute_conditional_stability_audit(
                         )
                         continue
 
-                    # Branche B : Données effectives insuffisantes
                     if n_complete_val < 2.0:
                         cell_insufficient_count += 1
                         arr_point.append(float("nan"))
@@ -1364,7 +1290,6 @@ def execute_conditional_stability_audit(
                         )
                         continue
 
-                    # Branche C : Exécution normale du bootstrap
                     try:
                         v13_res = v13.validate_manipulation(
                             df=df_fixed,
@@ -1386,7 +1311,7 @@ def execute_conditional_stability_audit(
                         pt_val = safe_float(v13_res.get("effect_value"))
                         low_val = safe_float(v13_res.get("ci_low"))
                         high_val = safe_float(v13_res.get("ci_high"))
-                        avail_val = bool(v13_res.get("ci_available", False))
+                        avail_val = bool(safe_bool(v13_res.get("ci_available")))
 
                         if avail_val and math.isfinite(low_val) and math.isfinite(high_val):
                             w_val = high_val - low_val
@@ -1477,7 +1402,6 @@ def execute_conditional_stability_audit(
                             )
                         )
 
-                # Agrégation fine à l'échelle du dataset fixé
                 np_pt = np.asarray(arr_point, dtype=np.float64)
                 np_low = np.asarray(arr_ci_low, dtype=np.float64)
                 np_high = np.asarray(arr_ci_high, dtype=np.float64)
@@ -1584,6 +1508,8 @@ def summarize_stability_across_datasets(dataset_summary_df: pd.DataFrame) -> pd.
         })
 
     return pd.DataFrame(summary_records).sort_values(group_dimensions).reset_index(drop=True)
+
+
 # ==============================================================================
 # PARTIE 4 : RAPPORT FORMEL, COMMAND-LINE INTERFACE ET ORCHESTRATEUR PRINCIPAL
 # ==============================================================================
@@ -1660,7 +1586,6 @@ def generate_comprehensive_audit_report(
     n_estimand_def = int(details_df["estimand_defined"].sum())
     n_ci_available = int(details_df["ci_available"].fillna(False).astype(bool).sum())
 
-    # Couverture inconditionnelle globale
     series_cov_uncond = details_df.loc[details_df["estimand_defined"], "coverage"]
     rate_cov_uncond = (
         float(series_cov_uncond.fillna(False).astype(bool).mean())
@@ -1668,7 +1593,6 @@ def generate_comprehensive_audit_report(
         else float("nan")
     )
 
-    # Couverture conditionnelle globale
     mask_cond = details_df["estimand_defined"] & details_df["ci_available"].fillna(False).astype(bool)
     rate_cov_cond = (
         float(details_df.loc[mask_cond, "coverage"].dropna().astype(bool).mean())
@@ -1754,10 +1678,6 @@ def generate_comprehensive_audit_report(
     return "\n".join(lines)
 
 
-# ==============================================================================
-# PIPELINE CENTRALISÉ D'ÉCRITURE SUR DISQUE
-# ==============================================================================
-
 def write_complete_audit_artifacts(
     output_directory: Path,
     file_prefix: str,
@@ -1796,10 +1716,6 @@ def write_complete_audit_artifacts(
     report_path = output_directory / f"{file_prefix}_report.txt"
     report_path.write_text(report_text, encoding=FILE_ENCODING)
 
-
-# ==============================================================================
-# ORCHESTRATEUR PRINCIPAL DE CAMPAGNE MONTE CARLO
-# ==============================================================================
 
 def execute_monte_carlo_campaign(args: argparse.Namespace) -> pd.DataFrame:
     """Exécute l'ensemble de la campagne Monte Carlo sur les 288 scénarios."""
@@ -1845,10 +1761,6 @@ def execute_monte_carlo_campaign(args: argparse.Namespace) -> pd.DataFrame:
     return pd.DataFrame([row.to_dict() for row in collected_rows])
 
 
-# ==============================================================================
-# CLI, VALIDATION DES PARAMÈTRES ET MAIN RUNNER
-# ==============================================================================
-
 def parse_command_line_arguments() -> argparse.ArgumentParser:
     """Construit l'analyseur d'arguments CLI de l'audit."""
     parser = argparse.ArgumentParser(
@@ -1875,7 +1787,7 @@ def parse_command_line_arguments() -> argparse.ArgumentParser:
     parser.add_argument(
         "--prefix",
         type=str,
-        default="audit_monte_carlo_v13_1",
+        default="audit_monte_carlo2_v13_1",
         help="Préfixe nominatif des artéfacts en sortie.",
     )
     parser.add_argument(
@@ -2033,3 +1945,7 @@ def main() -> int:
     except KeyboardInterrupt:
         sys.stderr.write("\n[INTERRUPTION] Audit interrompu par l'utilisateur.\n")
         return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
