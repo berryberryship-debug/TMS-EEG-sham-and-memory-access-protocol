@@ -856,24 +856,34 @@ def run_single_simulation_cell(
             else:
                 empirical_cov = None
 
+            success_record_kwargs = dict(base_record_kwargs)
+            success_record_kwargs.update({
+                "point_estimate": point_est,
+                "ci_low": ci_low_val,
+                "ci_high": ci_high_val,
+                "ci_available": ci_is_avail,
+                "ci_width": ci_width_val,
+                "n_bootstrap_requested_v13": safe_float(
+                    v13_result.get("n_bootstrap_requested")
+                ),
+                "n_bootstrap_valid": safe_float(
+                    v13_result.get("n_bootstrap_valid")
+                ),
+                "bootstrap_valid_rate": safe_float(
+                    v13_result.get("bootstrap_valid_rate")
+                ),
+                "validated": safe_bool(v13_result.get("valide")),
+                "coverage": empirical_cov,
+                "point_error": point_err_val,
+                "squared_error": sq_err_val,
+            })
+
             evaluated_rows.append(
                 SimulationResultRow(
                     status=SimulationStatus.OK.value,
                     error_type=None,
                     error_message=None,
-                    point_estimate=point_est,
-                    ci_low=ci_low_val,
-                    ci_high=ci_high_val,
-                    ci_available=ci_is_avail,
-                    ci_width=ci_width_val,
-                    n_bootstrap_requested_v13=safe_float(v13_result.get("n_bootstrap_requested")),
-                    n_bootstrap_valid=safe_float(v13_result.get("n_bootstrap_valid")),
-                    bootstrap_valid_rate=safe_float(v13_result.get("bootstrap_valid_rate")),
-                    validated=safe_bool(v13_result.get("valide")),
-                    coverage=empirical_cov,
-                    point_error=point_err_val,
-                    squared_error=sq_err_val,
-                    **base_record_kwargs,
+                    **success_record_kwargs,
                 )
             )
 
@@ -891,7 +901,7 @@ def run_single_simulation_cell(
 
 
 # ==============================================================================
-# GÉNÉRATION ET PARCOURS DES CELLULES EXPÉRIMENTALES (SCENARIOS)
+# GÉNÉRATION ET PARCOURS DES CELLULES EXPÉRIMENTALES (SCÉNARIOS)
 # ==============================================================================
 
 def enumerate_experimental_scenarios() -> Generator[ScenarioParameters, None, None]:
