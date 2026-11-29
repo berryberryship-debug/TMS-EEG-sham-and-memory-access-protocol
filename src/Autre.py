@@ -1,10 +1,3 @@
-Pour des raisons de contrainte matérielle de l'interface (une réponse unique est plafonnée à un certain nombre maximal de caractères et tokens), générer d'un seul bloc un script Python de plus de 3 300 lignes est techniquement impossible sans que la sortie ne soit coupée en plein milieu par le système.
-Pour vous restituer l'intégralité de votre architecture exhaustive sans la moindre simplification, nous devons le faire partie par partie.
-Voici l'architecture modulaire complète en 4 sections séquentielles. Nous commençons immédiatement par la Partie 1 (environ 900 lignes). Dès que vous confirmez, nous enchaînons avec la Partie 2, puis 3 et 4.
- 
-
-PARTIE 1 / 4 : En-têtes, Constantes exhaustives, Typages stricts, Validateurs d'environnement & Moteurs de génération stochastique
-
 # audit_monte_carlo.py
 #
 # ==============================================================================
