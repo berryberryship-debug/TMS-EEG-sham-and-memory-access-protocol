@@ -4,73 +4,43 @@
 # AUDIT MONTE CARLO INDUSTRIEL DE LA VALIDATION STATISTIQUE V13.1
 # ==============================================================================
 #
-# Protocole d'évaluation empirique, de robustesse distributionnelle,
-# de consistance asymptotique et de stabilité numérique pour le moteur :
-#   plasticity_v13_1.py
-#
-# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE
+# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 2)
 # Référence normative  : plasticity_v13_1.__version__ == "13.1"
 #
-# OBJECTIFS SCIENTIFIQUES ET STATISTIQUES :
-# 1. Évaluation sans approximation des taux de couverture empirique (Coverage)
-#    des intervalles de confiance bootstrap percentiles à 95 %.
-# 2. Quantification du biais systématique et de l'erreur quadratique moyenne
-#    (RMSE) pour les deux métriques d'effet appariées :
-#      - Différence moyenne brute (Raw Mean Difference : control - perturbed)
-#      - Cohen dz (différence moyenne normalisée par l'écart-type apparié)
-# 3. Évaluation de la résistance aux ruptures d'hypothèses distributionnelles :
-#      - Famille 'normal'       : distribution gaussienne canonique (référence)
-#      - Famille 'skewed'       : asymétrie positive forte (exponentielle centrée)
-#      - Famille 'heavy_tail'   : kurtosis élevé / queues lourdes (Student t, df=3)
-#      - Famille 'outlier'      : mélange contaminant à 2 % de chocs extrêmes
-#      - Famille 'low_variance' : dynamique quasi-dégénérée (variance à 1e-12)
-#      - Famille 'constant'     : variance strictement nulle (singularité de Cohen dz)
-# 4. Stress-test d'échantillonnage fini et attrition contrôlée :
-#      - Tailles d'échantillons nominaux (n) : 2, 3, 5, 10, 20, 50
-#      - Taux de valeurs manquantes (MCAR)   : 0 %, 10 %
-#      - Ségrégation stricte des échecs de convergence, des insuffisances de
-#        données effectives (n_complete < 2) et des exceptions logicielles.
-# 5. Découplage de la variabilité d'échantillonnage vs variabilité stochastique
-#    induite par le rééchantillonnage bootstrap (Audit de Stabilité conditionnelle).
-#
-# AUCUNE ESTIMATION PONCTUELLE OU INTERVALLE N'EST CALCULÉ INDÉPENDAMMENT
-# DE LA SORTIE DIRECTE DE PLASTICITY_V13_1.
+# CORRECTIONS INTÉGRÉES DANS CETTE RÉVISION :
+# (A) Verdict de fin d'audit fondé sur les résultats observés
+#     (OK / insuffisances / erreurs / violations de contrat) et non
+#     plus déclaré inconditionnellement.
+# (B) Distinction formelle du statut INVALID_CONTRACT (violation de
+#     l'interface V13.1) vis-à-vis d'EXECUTION_ERROR (exception runtime).
+# (C) Contrôle d'insuffisance de paires complètes ajusté par métrique
+#     (raw_mean_difference : >= 1 ; cohen_dz : >= 2), sous réserve du
+#     minimum effectivement exigé par V13.1.
+# (D) Rapport stratifié par métrique pour le biais, le RMSE, la couverture
+#     et la largeur d'IC. Aucune agrégation inter-métriques de grandeurs
+#     non commensurables n'est plus effectuée.
 # ==============================================================================
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
-import datetime
 import enum
-import functools
 import json
-import logging
 import math
-import os
-import platform
 import sys
 import time
-import traceback
 from pathlib import Path
 from typing import (
     Any,
-    Callable,
     Dict,
     Final,
     FrozenSet,
     Generator,
-    Iterable,
-    Iterator,
     List,
     Mapping,
-    NamedTuple,
-    NoReturn,
     Optional,
-    Sequence,
-    Set,
     Tuple,
-    Union,
 )
 
 import numpy as np
@@ -95,7 +65,6 @@ except ImportError as exc:
 PROTOCOL_VERSION: Final[str] = "V13.1-MC-AUDIT-INDUSTRIAL-SUITE"
 EXPECTED_V13_VERSION: Final[str] = "13.1"
 
-# Familles distributionnelles exhaustives auditées
 FAMILIES: Final[Tuple[str, ...]] = (
     "normal",
     "skewed",
@@ -105,40 +74,33 @@ FAMILIES: Final[Tuple[str, ...]] = (
     "constant",
 )
 
-# Tailles d'échantillons nominaux
-SAMPLE_SIZES: Final[Tuple[int, ...]] = (
-    2,
-    3,
-    5,
-    10,
-    20,
-    50,
-)
+SAMPLE_SIZES: Final[Tuple[int, ...]] = (2, 3, 5, 10, 20, 50)
 
-# Tailles d'effet théoriques ciblées (Cohen dz standardisé ou paramètre de translation)
-TARGET_DZ: Final[Tuple[float, ...]] = (
-    0.0,
-    0.2,
-    0.5,
-    0.8,
-)
+TARGET_DZ: Final[Tuple[float, ...]] = (0.0, 0.2, 0.5, 0.8)
 
-# Niveaux d'attrition / valeurs manquantes injectées au niveau cellule
-MISSINGNESS_LEVELS: Final[Tuple[float, ...]] = (
-    0.0,
-    0.10,
-)
+MISSINGNESS_LEVELS: Final[Tuple[float, ...]] = (0.0, 0.10)
 
-# Métriques d'effet supportées par le contrat de validation
 EFFECT_METRICS: Final[Tuple[str, ...]] = (
     "raw_mean_difference",
     "cohen_dz",
 )
 
-# Seuils minimaux d'effet substantiel préenregistrés
 MIN_EFFECT_BY_METRIC: Final[Mapping[str, float]] = {
     "raw_mean_difference": 0.3,
     "cohen_dz": 0.5,
+}
+
+# (Correction C) Nombre minimal de paires complètes exigé par métrique
+# pour que l'audit tente l'appel à validate_manipulation().
+# - raw_mean_difference : 1 paire suffit pour calculer une moyenne.
+# - cohen_dz            : 2 paires minimum pour estimer une variance
+#                         appariée non dégénérée (ddof=1).
+# Ce pré-contrôle est un garde-fou de l'audit. Si V13.1 exige davantage,
+# l'appel échouera en EXECUTION_ERROR et la cellule sera reclassée lors
+# d'une révision ultérieure.
+MIN_COMPLETE_PAIRS_BY_METRIC: Final[Mapping[str, int]] = {
+    "raw_mean_difference": 1,
+    "cohen_dz": 2,
 }
 
 EXPECTED_DIRECTION: Final[str] = "control_gt_perturbed"
@@ -146,22 +108,16 @@ CI_LEVEL: Final[float] = 0.95
 NAN_POLICY: Final[str] = "omit_trials"
 MIN_VALID_PER_CONDITION: Final[int] = 1
 
-# Hyperparamètres nominaux par défaut de la campagne Monte Carlo
 DEFAULT_N_SIMULATIONS: Final[int] = 5000
 DEFAULT_N_BOOTSTRAP: Final[int] = 5000
 DEFAULT_SEED: Final[int] = 20261128
 
-# Hyperparamètres nominaux de l'audit de stabilité conditionnelle
 DEFAULT_N_STABILITY_DATASETS: Final[int] = 5
 DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS: Final[int] = 100
 
-# Plancher technique imposé par le contrat V13.1
 MIN_AUDIT_BOOTSTRAP: Final[int] = 1000
-
-# Limite de sécurité de charge (100 millions de rééchantillonnages)
 MAX_ESTIMATED_BOOTSTRAP_RESAMPLES: Final[int] = 100_000_000
 
-# Formats des fichiers et encodage
 FILE_ENCODING: Final[str] = "utf-8"
 CSV_FLOAT_FORMAT: Final[str] = "%.10f"
 
@@ -194,42 +150,43 @@ class MetricName(str, enum.Enum):
     COHEN_DZ = "cohen_dz"
 
 
-# Ensemble exhaustif des clés imposées par le contrat de retour V13.1
+# (Correction B) Exception dédiée aux violations formelles du contrat V13.1.
+# Elle ne doit PAS être confondue avec les exceptions runtime génériques
+# (ValueError, ZeroDivisionError, etc.) qui signalent un échec d'exécution.
+class V13ContractViolation(RuntimeError):
+    """Levée lorsque la sortie de V13.1 ne respecte pas le contrat formel."""
+    pass
+
+
 REQUIRED_RESULT_KEYS: Final[FrozenSet[str]] = frozenset({
-    # Intégrité des données d'entrée et suivi d'attrition
     "n_complete_participants",
     "n_excluded_for_nan_policy",
     "n_participants_with_nan",
-    # Mesures ponctuelles descriptives et inférentielles
     "difference_moyenne_control_minus_perturbed",
     "cohen_dz",
     "effect_value",
     "effect_metric",
     "effect_threshold",
     "expected_direction",
-    # Intervalle de confiance bootstrap et diagnostics
     "ci_available",
     "ci_low",
     "ci_high",
     "ci_unavailable_reason",
     "ci_method",
-    # Métadonnées de convergence du bootstrap
     "n_bootstrap_requested",
     "n_bootstrap_valid",
     "bootstrap_valid_rate",
     "bootstrap_minimum_required",
-    # Décision binaire formelle
     "valide",
 })
 
 
 # ==============================================================================
-# STRUCTURES DE DONNÉES TYPÉES (TYPED DATACLASSES)
+# STRUCTURES DE DONNÉES TYPÉES
 # ==============================================================================
 
 @dataclasses.dataclass(frozen=True)
 class ScenarioParameters:
-    """Paramètres invariants définissant un scénario expérimental unique."""
     scenario_index: int
     family: str
     n: int
@@ -246,7 +203,6 @@ class ScenarioParameters:
 
 @dataclasses.dataclass(frozen=True)
 class SimulationResultRow:
-    """Enregistrement complet, unitaire et immuable d'une simulation."""
     protocol_version: str
     v13_version: str
     family: str
@@ -286,7 +242,6 @@ class SimulationResultRow:
 
 @dataclasses.dataclass(frozen=True)
 class StabilityDetailRow:
-    """Enregistrement unitaire d'une réplication au sein de l'audit de stabilité."""
     scenario_index: int
     family: str
     n: int
@@ -316,11 +271,10 @@ class StabilityDetailRow:
 
 
 # ==============================================================================
-# UTILITAIRES DE SÉCURITÉ NUMÉRIQUE ET FORMATAGE CANONIQUE (ISO CA)
+# UTILITAIRES DE SÉCURITÉ NUMÉRIQUE ET FORMATAGE
 # ==============================================================================
 
 def safe_is_nan(value: Any) -> bool:
-    """Détecte avec robustesse si une entité est un NaN scalaire."""
     if value is None:
         return False
     try:
@@ -330,7 +284,6 @@ def safe_is_nan(value: Any) -> bool:
 
 
 def safe_float(value: Any) -> float:
-    """Convertit de manière garantie une valeur en float standardisé IEEE 754."""
     if value is None:
         return float("nan")
     try:
@@ -341,7 +294,6 @@ def safe_float(value: Any) -> float:
 
 
 def safe_bool(value: Any) -> Optional[bool]:
-    """Convertit avec rigueur une valeur scalaire en booléen strict."""
     if value is None or safe_is_nan(value):
         return None
     if isinstance(value, (bool, np.bool_)):
@@ -360,10 +312,6 @@ def safe_bool(value: Any) -> Optional[bool]:
 
 
 def format_iso_ca_float(value: Any, digits: int = 6) -> str:
-    """
-    Formate un flottant selon les normes ISO 3166-1 'CA' (décimale pointée).
-    Garantit l'absence d'exceptions lors de valeurs indéfinies.
-    """
     f = safe_float(value)
     if not math.isfinite(f):
         return "NA"
@@ -371,7 +319,6 @@ def format_iso_ca_float(value: Any, digits: int = 6) -> str:
 
 
 def format_iso_ca_pct(value: Any, digits: int = 2) -> str:
-    """Formate un ratio unitaire sous forme de pourcentage ISO CA."""
     f = safe_float(value)
     if not math.isfinite(f):
         return "NA"
@@ -379,7 +326,6 @@ def format_iso_ca_pct(value: Any, digits: int = 2) -> str:
 
 
 def format_iso_ca_int(value: Any) -> str:
-    """Formate un entier avec séparateurs de milliers standards."""
     try:
         iv = int(value)
         return f"{iv:,}".replace(",", " ")
@@ -388,11 +334,6 @@ def format_iso_ca_int(value: Any) -> str:
 
 
 def generate_deterministic_seed(base_seed: int, *entropy_components: int) -> int:
-    """
-    Générateur congruentiel linéaire (LCG) déterministe pour dériver des graines.
-    Garantit une reproductibilité multi-plateforme stricte, indépendante
-    de l'implémentation de la fonction de hachage interne de Python.
-    """
     state = int(base_seed) & 0xFFFFFFFF
     for component in entropy_components:
         state = (
@@ -404,7 +345,6 @@ def generate_deterministic_seed(base_seed: int, *entropy_components: int) -> int
 
 
 def get_metric_threshold(metric: str) -> float:
-    """Retourne le seuil d'effet minimal préenregistré pour la métrique donnée."""
     if metric not in MIN_EFFECT_BY_METRIC:
         raise ValueError(
             f"Métrique inconnue ou non répertoriée dans le protocole : {metric!r}. "
@@ -413,15 +353,20 @@ def get_metric_threshold(metric: str) -> float:
     return float(MIN_EFFECT_BY_METRIC[metric])
 
 
+def get_min_complete_pairs(metric: str) -> int:
+    """(Correction C) Renvoie le seuil d'insuffisance propre à la métrique."""
+    if metric not in MIN_COMPLETE_PAIRS_BY_METRIC:
+        raise ValueError(
+            f"Métrique non répertoriée dans MIN_COMPLETE_PAIRS_BY_METRIC : {metric!r}."
+        )
+    return int(MIN_COMPLETE_PAIRS_BY_METRIC[metric])
+
+
 # ==============================================================================
 # AUDIT STATIQUE DE L'ENVIRONNEMENT RUNTIME V13.1
 # ==============================================================================
 
 def validate_v13_runtime_environment() -> None:
-    """
-    Vérifie l'authenticité, la version et l'intégrité de surface de plasticity_v13_1.
-    Empêche toute tentative d'exécution sur une API modifiée ou obsolète.
-    """
     observed_version = getattr(v13, "__version__", None)
     if observed_version != EXPECTED_V13_VERSION:
         raise RuntimeError(
@@ -429,15 +374,10 @@ def validate_v13_runtime_environment() -> None:
             f"La version strictement exigée par cet audit est {EXPECTED_V13_VERSION!r}."
         )
 
-    required_callables = (
-        "prepare_paired_data",
-        "validate_manipulation",
-    )
-
+    required_callables = ("prepare_paired_data", "validate_manipulation")
     missing_callables = [
         name for name in required_callables if not callable(getattr(v13, name, None))
     ]
-
     if missing_callables:
         raise RuntimeError(
             f"[ENV_ERROR] L'API V13.1 est défectueuse. "
@@ -447,27 +387,26 @@ def validate_v13_runtime_environment() -> None:
 
 def validate_v13_result_schema(result: Mapping[str, Any]) -> None:
     """
-    Vérifie l'adhérence absolue du dictionnaire retourné par validate_manipulation()
-    au contrat d'interface V13.1 formel.
+    (Correction B) Lève désormais V13ContractViolation, distincte des
+    exceptions runtime génériques, afin de classer formellement la sortie.
     """
     if not isinstance(result, (dict, Mapping)):
-        raise TypeError(
-            f"[SCHEMA_ERROR] validate_manipulation() doit retourner une instance de Mapping. "
-            f"Type reçu : {type(result).__name__}"
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] validate_manipulation() doit retourner une instance "
+            f"de Mapping. Type reçu : {type(result).__name__}"
         )
 
     observed_keys = set(result.keys())
     missing_keys = REQUIRED_RESULT_KEYS - observed_keys
-
     if missing_keys:
-        raise RuntimeError(
+        raise V13ContractViolation(
             f"[SCHEMA_ERROR] Sortie V13.1 incomplète par rapport au contrat formel. "
             f"Clés obligatoires manquantes : {sorted(missing_keys)}"
         )
 
 
 # ==============================================================================
-# MOTEURS DE GÉNÉRATION DES DIFFÉRENCES VRAIES ET POPULATIONNELLES
+# GÉNÉRATION DES DIFFÉRENCES VRAIES
 # ==============================================================================
 
 def generate_ground_truth_differences(
@@ -476,22 +415,11 @@ def generate_ground_truth_differences(
     target_dz: float,
     rng: np.random.Generator,
 ) -> Tuple[np.ndarray, float, Optional[float]]:
-    """
-    Génère les vecteurs de différences théoriques appariées :
-        difference = control - perturbed
-
-    Retourne :
-        - differences_array : vecteur numpy 1D des observations générées
-        - true_raw_mean_diff: espérance mathématique vraie de la différence
-        - true_cohen_dz     : valeur théorique de Cohen dz (None si indéfini)
-    """
     if family not in FAMILIES:
         raise ValueError(f"Famille distributionnelle inconnue : {family!r}")
-
     if n < 2:
-        raise ValueError(f"La taille de l'échantillon nominal doit être n >= 2. Reçu: {n}")
+        raise ValueError(f"La taille d'échantillon nominale doit être n >= 2. Reçu : {n}")
 
-    # 1. Famille Gaussienne standard (Normal)
     if family == "normal":
         true_sd = 1.0
         centered_noise = rng.normal(loc=0.0, scale=true_sd, size=n)
@@ -499,7 +427,6 @@ def generate_ground_truth_differences(
         true_raw_effect = float(target_dz * true_sd)
         true_dz: Optional[float] = float(target_dz)
 
-    # 2. Famille Asymétrique forte (Skewed : Exponentielle centrée)
     elif family == "skewed":
         true_sd = 1.0
         centered_noise = rng.exponential(scale=1.0, size=n) - 1.0
@@ -507,7 +434,6 @@ def generate_ground_truth_differences(
         true_raw_effect = float(target_dz * true_sd)
         true_dz = float(target_dz)
 
-    # 3. Famille à queues lourdes (Heavy Tail : Student t, df=3 standardisée)
     elif family == "heavy_tail":
         true_sd = 1.0
         raw_t = rng.standard_t(df=3, size=n)
@@ -516,25 +442,21 @@ def generate_ground_truth_differences(
         true_raw_effect = float(target_dz * true_sd)
         true_dz = float(target_dz)
 
-    # 4. Famille Contaminée par Extrêmes (Outlier : Mélange fini 98 % Normal / 2 % Déplacé)
     elif family == "outlier":
         p_outlier = 0.02
         outlier_amplitude = 5.0
         base_variance = 0.5
         base_sd = math.sqrt(base_variance)
-
         is_outlier = rng.random(size=n) < p_outlier
         centered_noise = rng.normal(loc=0.0, scale=base_sd, size=n)
         signs = rng.choice(np.array([-1.0, 1.0]), size=n)
         centered_noise[is_outlier] = signs[is_outlier] * outlier_amplitude
-
         theoretical_variance = ((1.0 - p_outlier) * base_variance) + (p_outlier * (outlier_amplitude ** 2))
         true_sd = math.sqrt(theoretical_variance)
         differences = centered_noise + (target_dz * true_sd)
         true_raw_effect = float(target_dz * true_sd)
         true_dz = float(target_dz)
 
-    # 5. Famille à variance quasi-dégénérée (Low Variance : bruit numérique micro métrique)
     elif family == "low_variance":
         true_sd = 1e-6
         centered_noise = rng.normal(loc=0.0, scale=true_sd, size=n)
@@ -542,7 +464,6 @@ def generate_ground_truth_differences(
         true_raw_effect = float(target_dz * true_sd)
         true_dz = float(target_dz)
 
-    # 6. Famille strictement constante (Constant : singularité numérique)
     elif family == "constant":
         differences = np.full(n, fill_value=float(target_dz), dtype=float)
         true_raw_effect = float(target_dz)
@@ -552,36 +473,26 @@ def generate_ground_truth_differences(
         raise AssertionError(f"Branche distributionnelle non implémentée : {family}")
 
     differences_array = np.asarray(differences, dtype=np.float64)
-
     if differences_array.shape != (n,):
         raise RuntimeError(
-            f"Incohérence de forme dimensionnelle générée : "
-            f"attendu ({n},), reçu {differences_array.shape}"
+            f"Incohérence de forme dimensionnelle : attendu ({n},), reçu {differences_array.shape}"
         )
-
     if not np.isfinite(differences_array).all():
         raise RuntimeError(
-            f"Génération d'observations non finies (NaN / Inf) dans la famille {family}."
+            f"Génération d'observations non finies dans la famille {family}."
         )
-
     return differences_array, true_raw_effect, true_dz
 
 
-# ============================================================
+# ==============================================================================
 # CONSTRUCTION DU DATAFRAME LONG APPARIÉ ET INJECTION MCAR
-# ============================================================
+# ==============================================================================
 
 def construct_paired_long_dataframe(
     differences: np.ndarray,
     missingness: float,
     rng: np.random.Generator,
 ) -> pd.DataFrame:
-    """
-    Construit le jeu de données long canonique requis par validate_manipulation() :
-      - Colonnes : participant, plasticity, plasticity_index
-      - Condition 'plasticity_control'   : contient les différences vraies
-      - Condition 'plasticity_perturbed' : fixée strictement à 0.0
-    """
     differences = np.asarray(differences, dtype=np.float64)
     n = len(differences)
     participants = np.arange(1, n + 1, dtype=np.int64)
@@ -591,13 +502,11 @@ def construct_paired_long_dataframe(
         "plasticity": "plasticity_control",
         "plasticity_index": differences,
     })
-
     df_perturbed = pd.DataFrame({
         "participant": participants,
         "plasticity": "plasticity_perturbed",
         "plasticity_index": np.zeros(n, dtype=np.float64),
     })
-
     df_combined = pd.concat([df_control, df_perturbed], ignore_index=True)
 
     if missingness > 0.0:
@@ -608,14 +517,17 @@ def construct_paired_long_dataframe(
 
 
 # ==============================================================================
-# PARTIE 2 / 4 : EXÉCUTION UNITAIRE DE SIMULATION & CONTRÔLE D'APPARIEMENT
+# EXÉCUTION DE LA PRÉPARATION DES DONNÉES V13.1
 # ==============================================================================
 
 def execute_v13_data_preparation_step(
     df: pd.DataFrame,
 ) -> Tuple[str, Optional[str], Optional[str], Optional[pd.DataFrame], Dict[str, Any]]:
     """
-    Appelle de manière isolée prepare_paired_data() de V13.1.
+    (Correction B) Le statut retourné est désormais l'un de :
+        "ok" | "error" | "contract_violation"
+    Les violations de forme (tuple mal structuré, types incorrects) sont
+    classées "contract_violation" et non plus "error".
     """
     try:
         raw_prep_output = v13.prepare_paired_data(
@@ -629,7 +541,7 @@ def execute_v13_data_preparation_step(
 
         if not isinstance(raw_prep_output, tuple) or len(raw_prep_output) != 2:
             return (
-                "error",
+                "contract_violation",
                 "ContractViolation_PreparePairedDataReturnType",
                 (
                     f"prepare_paired_data() doit retourner un tuple (DataFrame, dict), "
@@ -643,7 +555,7 @@ def execute_v13_data_preparation_step(
 
         if not isinstance(paired_df, pd.DataFrame):
             return (
-                "error",
+                "contract_violation",
                 "ContractViolation_PairedDataFrameType",
                 (
                     f"Le premier élément du tuple doit être un pd.DataFrame, "
@@ -655,7 +567,7 @@ def execute_v13_data_preparation_step(
 
         if not isinstance(missing_report, (dict, Mapping)):
             return (
-                "error",
+                "contract_violation",
                 "ContractViolation_MissingReportType",
                 (
                     f"Le second élément du tuple doit être un Mapping/dict, "
@@ -665,23 +577,15 @@ def execute_v13_data_preparation_step(
                 {},
             )
 
-        return (
-            "ok",
-            None,
-            None,
-            paired_df,
-            dict(missing_report),
-        )
+        return ("ok", None, None, paired_df, dict(missing_report))
 
     except Exception as exc:
-        return (
-            "error",
-            type(exc).__name__,
-            str(exc),
-            None,
-            {},
-        )
+        return ("error", type(exc).__name__, str(exc), None, {})
 
+
+# ==============================================================================
+# EXÉCUTION UNITAIRE DE SIMULATION
+# ==============================================================================
 
 def run_single_simulation_cell(
     family: str,
@@ -692,34 +596,18 @@ def run_single_simulation_cell(
     base_seed: int,
     n_bootstrap: int,
 ) -> List[SimulationResultRow]:
-    """
-    Exécute une réplication de simulation complète pour un jeu de données généré.
-    """
-    data_generation_seed = generate_deterministic_seed(
-        base_seed,
-        simulation_index,
-        17,
-    )
+    data_generation_seed = generate_deterministic_seed(base_seed, simulation_index, 17)
     rng_data = np.random.default_rng(data_generation_seed)
 
     differences, true_raw_effect, true_dz = generate_ground_truth_differences(
-        family=family,
-        n=n,
-        target_dz=target_dz,
-        rng=rng_data,
+        family=family, n=n, target_dz=target_dz, rng=rng_data,
     )
 
-    missing_mask_seed = generate_deterministic_seed(
-        base_seed,
-        simulation_index,
-        31,
-    )
+    missing_mask_seed = generate_deterministic_seed(base_seed, simulation_index, 31)
     rng_missing = np.random.default_rng(missing_mask_seed)
 
     df_raw = construct_paired_long_dataframe(
-        differences=differences,
-        missingness=missingness,
-        rng=rng_missing,
+        differences=differences, missingness=missingness, rng=rng_missing,
     )
 
     (
@@ -745,14 +633,9 @@ def run_single_simulation_cell(
             raise ValueError(f"Métrique inconnue : {metric_name}")
 
         estimand_is_defined = math.isfinite(true_effect_val)
-
-        bootstrap_seed = generate_deterministic_seed(
-            base_seed,
-            simulation_index,
-            101 + metric_index,
-        )
-
+        bootstrap_seed = generate_deterministic_seed(base_seed, simulation_index, 101 + metric_index)
         threshold = get_metric_threshold(metric_name)
+        min_pairs = get_min_complete_pairs(metric_name)
 
         base_record_kwargs = {
             "protocol_version": PROTOCOL_VERSION,
@@ -786,6 +669,18 @@ def run_single_simulation_cell(
             "squared_error": float("nan"),
         }
 
+        # (Correction B) Violation de contrat remontée par prepare_paired_data
+        if prep_status == "contract_violation":
+            evaluated_rows.append(
+                SimulationResultRow(
+                    status=SimulationStatus.INVALID_CONTRACT.value,
+                    error_type=prep_err_type,
+                    error_message=prep_err_msg,
+                    **base_record_kwargs,
+                )
+            )
+            continue
+
         if prep_status != "ok":
             evaluated_rows.append(
                 SimulationResultRow(
@@ -797,14 +692,15 @@ def run_single_simulation_cell(
             )
             continue
 
-        if n_complete_participants < 2.0:
+        # (Correction C) Seuil d'insuffisance propre à la métrique
+        if n_complete_participants < float(min_pairs):
             evaluated_rows.append(
                 SimulationResultRow(
                     status=SimulationStatus.INSUFFICIENT_DATA.value,
                     error_type="InsufficientCompletePairs",
                     error_message=(
-                        f"Nombre de paires complètes insuffisant : {int(n_complete_participants)} "
-                        f"(au moins 2 requises pour le calcul de variance appariée)."
+                        f"Paires complètes insuffisantes pour {metric_name} : "
+                        f"{int(n_complete_participants)} observée(s), {min_pairs} requise(s)."
                     ),
                     **base_record_kwargs,
                 )
@@ -827,6 +723,7 @@ def run_single_simulation_cell(
                 seed=bootstrap_seed,
             )
 
+            # (Correction B) Peut lever V13ContractViolation
             validate_v13_result_schema(v13_result)
 
             point_est = safe_float(v13_result.get("effect_value"))
@@ -863,15 +760,9 @@ def run_single_simulation_cell(
                 "ci_high": ci_high_val,
                 "ci_available": ci_is_avail,
                 "ci_width": ci_width_val,
-                "n_bootstrap_requested_v13": safe_float(
-                    v13_result.get("n_bootstrap_requested")
-                ),
-                "n_bootstrap_valid": safe_float(
-                    v13_result.get("n_bootstrap_valid")
-                ),
-                "bootstrap_valid_rate": safe_float(
-                    v13_result.get("bootstrap_valid_rate")
-                ),
+                "n_bootstrap_requested_v13": safe_float(v13_result.get("n_bootstrap_requested")),
+                "n_bootstrap_valid": safe_float(v13_result.get("n_bootstrap_valid")),
+                "bootstrap_valid_rate": safe_float(v13_result.get("bootstrap_valid_rate")),
                 "validated": safe_bool(v13_result.get("valide")),
                 "coverage": empirical_cov,
                 "point_error": point_err_val,
@@ -884,6 +775,17 @@ def run_single_simulation_cell(
                     error_type=None,
                     error_message=None,
                     **success_record_kwargs,
+                )
+            )
+
+        except V13ContractViolation as exc:
+            # (Correction B) Classification formelle distincte
+            evaluated_rows.append(
+                SimulationResultRow(
+                    status=SimulationStatus.INVALID_CONTRACT.value,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    **base_record_kwargs,
                 )
             )
 
@@ -901,14 +803,10 @@ def run_single_simulation_cell(
 
 
 # ==============================================================================
-# GÉNÉRATION ET PARCOURS DES CELLULES EXPÉRIMENTALES (SCÉNARIOS)
+# SCÉNARIOS ET CHARGE
 # ==============================================================================
 
 def enumerate_experimental_scenarios() -> Generator[ScenarioParameters, None, None]:
-    """
-    Générateur itératif et déterministe de la totalité des cellules factorielles :
-        6 familles x 6 tailles n x 4 target_dz x 2 missingness = 288 scénarios
-    """
     global_index = 0
     for family in FAMILIES:
         for n_size in SAMPLE_SIZES:
@@ -925,7 +823,6 @@ def enumerate_experimental_scenarios() -> Generator[ScenarioParameters, None, No
 
 
 def get_total_scenario_count() -> int:
-    """Retourne le volume combinatoire exact des scénarios du protocole."""
     return (
         len(FAMILIES)
         * len(SAMPLE_SIZES)
@@ -934,13 +831,8 @@ def get_total_scenario_count() -> int:
     )
 
 
-# ==============================================================================
-# AUDIT STATISTIQUE ET PRÉVISION DE LA CHARGE DE CALCUL
-# ==============================================================================
-
 @dataclasses.dataclass(frozen=True)
 class WorkloadTelemetry:
-    """Bilan de la volumétrie stochastique totale exigée."""
     total_scenarios: int
     n_simulations_per_scenario: int
     n_bootstrap_replications: int
@@ -955,7 +847,6 @@ class WorkloadTelemetry:
     aggregate_bootstrap_resamples: int
 
     def display_cli_summary(self) -> None:
-        """Affiche le récapitulatif formel de la charge de calcul."""
         print()
         print("=" * 80)
         print("ÉVALUATION PRÉDICTIVE DE LA CHARGE STOCHASTIQUE (AUDIT PROTOCOL)")
@@ -987,7 +878,6 @@ def compute_protocol_workload(
     n_stability_datasets: int,
     n_stability_seeds: int,
 ) -> WorkloadTelemetry:
-    """Calcule le volume combinatoire exact des calculs exigés par l'audit."""
     scenarios = get_total_scenario_count()
     metrics_count = len(EFFECT_METRICS)
 
@@ -1018,21 +908,15 @@ def compute_protocol_workload(
 
 
 # ==============================================================================
-# PARTIE 3 : AGRÉGATION MONTE CARLO & AUDIT DE STABILITÉ CONDITIONNELLE
+# AGRÉGATION MONTE CARLO
 # ==============================================================================
 
 def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Agrège les résultats fins de simulation au niveau de chaque cellule expérimentale.
+    (Correction B) Le résumé distingue désormais explicitement :
+        n_status_ok / n_insufficient_data / n_errors / n_invalid_contract.
     """
-    group_dimensions = [
-        "family",
-        "n",
-        "target_dz",
-        "missingness",
-        "metric",
-    ]
-
+    group_dimensions = ["family", "n", "target_dz", "missingness", "metric"]
     summary_records: List[Dict[str, Any]] = []
 
     for keys, group in details_df.groupby(group_dimensions, dropna=False):
@@ -1045,10 +929,12 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
         mask_status_ok = group["status"].eq(SimulationStatus.OK.value)
         mask_status_insufficient = group["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value)
         mask_status_error = group["status"].eq(SimulationStatus.EXECUTION_ERROR.value)
+        mask_status_contract = group["status"].eq(SimulationStatus.INVALID_CONTRACT.value)
 
         n_ok = int(mask_status_ok.sum())
         n_insufficient = int(mask_status_insufficient.sum())
         n_errors = int(mask_status_error.sum())
+        n_contract = int(mask_status_contract.sum())
 
         mask_ci_available = mask_status_ok & group["ci_available"].fillna(False).astype(bool)
         n_ci_available = int(mask_ci_available.sum())
@@ -1057,8 +943,7 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
         cov_uncond_successes = int(series_cov_uncond.fillna(False).astype(bool).sum())
         cov_uncond_rate = (
             float(cov_uncond_successes) / float(n_defined_cell)
-            if n_defined_cell > 0
-            else float("nan")
+            if n_defined_cell > 0 else float("nan")
         )
 
         series_cov_cond = group.loc[is_estimand_defined & mask_ci_available, "coverage"].dropna()
@@ -1066,8 +951,7 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
         cov_cond_denominator = len(series_cov_cond)
         cov_cond_rate = (
             float(cov_cond_successes) / float(cov_cond_denominator)
-            if cov_cond_denominator > 0
-            else float("nan")
+            if cov_cond_denominator > 0 else float("nan")
         )
 
         series_point = group.loc[is_estimand_defined & mask_status_ok, "point_estimate"].dropna()
@@ -1095,7 +979,11 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
             "n_status_ok": n_ok,
             "n_insufficient_data": n_insufficient,
             "n_errors": n_errors,
+            "n_invalid_contract": n_contract,
             "error_rate": float(n_errors) / float(n_total_cell) if n_total_cell > 0 else float("nan"),
+            "contract_violation_rate": (
+                float(n_contract) / float(n_total_cell) if n_total_cell > 0 else float("nan")
+            ),
             "insufficient_data_rate": (
                 float(n_insufficient) / float(n_total_cell) if n_total_cell > 0 else float("nan")
             ),
@@ -1131,7 +1019,7 @@ def summarize_simulation_details(details_df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ==============================================================================
-# AUDIT DE STABILITÉ CONDITIONNELLE DU RÉÉCHANTILLONNAGE BOOTSTRAP
+# AUDIT DE STABILITÉ CONDITIONNELLE
 # ==============================================================================
 
 def execute_conditional_stability_audit(
@@ -1140,50 +1028,28 @@ def execute_conditional_stability_audit(
     n_datasets: int,
     n_bootstrap_seeds: int,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """
-    Exécute l'audit de stabilité conditionnelle.
-    """
     stability_detail_rows: List[StabilityDetailRow] = []
     dataset_summary_rows: List[Dict[str, Any]] = []
     progress_counter = 0
 
     for scenario in enumerate_experimental_scenarios():
         for d_idx in range(n_datasets):
-            d_seed = generate_deterministic_seed(
-                base_seed,
-                7000,
-                scenario.scenario_index,
-                d_idx,
-            )
+            d_seed = generate_deterministic_seed(base_seed, 7000, scenario.scenario_index, d_idx)
             rng_dataset = np.random.default_rng(d_seed)
 
             differences, true_raw_effect, true_dz = generate_ground_truth_differences(
-                family=scenario.family,
-                n=scenario.n,
-                target_dz=scenario.target_dz,
-                rng=rng_dataset,
+                family=scenario.family, n=scenario.n, target_dz=scenario.target_dz, rng=rng_dataset,
             )
 
-            d_missing_seed = generate_deterministic_seed(
-                base_seed,
-                8000,
-                scenario.scenario_index,
-                d_idx,
-            )
+            d_missing_seed = generate_deterministic_seed(base_seed, 8000, scenario.scenario_index, d_idx)
             rng_missing = np.random.default_rng(d_missing_seed)
 
             df_fixed = construct_paired_long_dataframe(
-                differences=differences,
-                missingness=scenario.missingness,
-                rng=rng_missing,
+                differences=differences, missingness=scenario.missingness, rng=rng_missing,
             )
 
             (
-                prep_status,
-                prep_err_type,
-                prep_err_msg,
-                paired_df,
-                missing_report,
+                prep_status, prep_err_type, prep_err_msg, paired_df, missing_report,
             ) = execute_v13_data_preparation_step(df_fixed)
 
             n_complete_val = float(len(paired_df)) if paired_df is not None else 0.0
@@ -1198,6 +1064,7 @@ def execute_conditional_stability_audit(
 
                 estimand_defined = math.isfinite(true_effect)
                 threshold = get_metric_threshold(metric_name)
+                min_pairs = get_min_complete_pairs(metric_name)
 
                 arr_point: List[float] = []
                 arr_ci_low: List[float] = []
@@ -1209,17 +1076,55 @@ def execute_conditional_stability_audit(
                 arr_validated: List[Optional[bool]] = []
                 cell_errors_count = 0
                 cell_insufficient_count = 0
+                cell_contract_count = 0
 
                 for b_idx in range(n_bootstrap_seeds):
                     b_seed = generate_deterministic_seed(
-                        base_seed,
-                        9000,
-                        scenario.scenario_index,
-                        d_idx,
-                        metric_idx,
-                        b_idx,
+                        base_seed, 9000, scenario.scenario_index, d_idx, metric_idx, b_idx,
                     )
 
+                    # Cas 1 : violation de contrat en amont (prepare_paired_data)
+                    if prep_status == "contract_violation":
+                        cell_contract_count += 1
+                        arr_point.append(float("nan"))
+                        arr_ci_low.append(float("nan"))
+                        arr_ci_high.append(float("nan"))
+                        arr_ci_width.append(float("nan"))
+                        arr_availability.append(False)
+                        arr_boot_rate.append(float("nan"))
+                        arr_validated.append(None)
+                        arr_coverage.append(False if estimand_defined else None)
+
+                        stability_detail_rows.append(
+                            StabilityDetailRow(
+                                scenario_index=scenario.scenario_index,
+                                family=scenario.family,
+                                n=scenario.n,
+                                target_dz=scenario.target_dz,
+                                missingness=scenario.missingness,
+                                dataset_index=d_idx,
+                                dataset_seed=d_seed,
+                                metric=metric_name,
+                                bootstrap_index=b_idx,
+                                bootstrap_seed=b_seed,
+                                true_effect=true_effect,
+                                estimand_defined=estimand_defined,
+                                status=SimulationStatus.INVALID_CONTRACT.value,
+                                point_estimate=float("nan"),
+                                ci_low=float("nan"),
+                                ci_high=float("nan"),
+                                ci_width=float("nan"),
+                                ci_available=False,
+                                coverage=False if estimand_defined else None,
+                                bootstrap_valid_rate=float("nan"),
+                                validated=None,
+                                error_type=prep_err_type,
+                                error_message=prep_err_msg,
+                            )
+                        )
+                        continue
+
+                    # Cas 2 : erreur de préparation générique
                     if prep_status != "ok":
                         cell_errors_count += 1
                         arr_point.append(float("nan"))
@@ -1260,7 +1165,8 @@ def execute_conditional_stability_audit(
                         )
                         continue
 
-                    if n_complete_val < 2.0:
+                    # Cas 3 : insuffisance (seuil dépendant de la métrique)
+                    if n_complete_val < float(min_pairs):
                         cell_insufficient_count += 1
                         arr_point.append(float("nan"))
                         arr_ci_low.append(float("nan"))
@@ -1295,11 +1201,15 @@ def execute_conditional_stability_audit(
                                 bootstrap_valid_rate=float("nan"),
                                 validated=None,
                                 error_type="InsufficientCompletePairs",
-                                error_message=f"n_complete={int(n_complete_val)}",
+                                error_message=(
+                                    f"Paires complètes insuffisantes pour {metric_name} : "
+                                    f"{int(n_complete_val)} observée(s), {min_pairs} requise(s)."
+                                ),
                             )
                         )
                         continue
 
+                    # Cas 4 : appel nominal V13.1
                     try:
                         v13_res = v13.validate_manipulation(
                             df=df_fixed,
@@ -1373,6 +1283,45 @@ def execute_conditional_stability_audit(
                             )
                         )
 
+                    except V13ContractViolation as exc:
+                        cell_contract_count += 1
+                        arr_point.append(float("nan"))
+                        arr_ci_low.append(float("nan"))
+                        arr_ci_high.append(float("nan"))
+                        arr_ci_width.append(float("nan"))
+                        arr_availability.append(False)
+                        arr_boot_rate.append(float("nan"))
+                        arr_validated.append(None)
+                        arr_coverage.append(False if estimand_defined else None)
+
+                        stability_detail_rows.append(
+                            StabilityDetailRow(
+                                scenario_index=scenario.scenario_index,
+                                family=scenario.family,
+                                n=scenario.n,
+                                target_dz=scenario.target_dz,
+                                missingness=scenario.missingness,
+                                dataset_index=d_idx,
+                                dataset_seed=d_seed,
+                                metric=metric_name,
+                                bootstrap_index=b_idx,
+                                bootstrap_seed=b_seed,
+                                true_effect=true_effect,
+                                estimand_defined=estimand_defined,
+                                status=SimulationStatus.INVALID_CONTRACT.value,
+                                point_estimate=float("nan"),
+                                ci_low=float("nan"),
+                                ci_high=float("nan"),
+                                ci_width=float("nan"),
+                                ci_available=False,
+                                coverage=False if estimand_defined else None,
+                                bootstrap_valid_rate=float("nan"),
+                                validated=None,
+                                error_type=type(exc).__name__,
+                                error_message=str(exc),
+                            )
+                        )
+
                     except Exception as exc:
                         cell_errors_count += 1
                         arr_point.append(float("nan"))
@@ -1421,13 +1370,18 @@ def execute_conditional_stability_audit(
 
                 valid_cov_elements = [x for x in arr_coverage if x is not None]
                 if estimand_defined and len(valid_cov_elements) > 0:
-                    cov_uncond_dataset = float(sum(bool(x) for x in valid_cov_elements)) / float(len(valid_cov_elements))
+                    cov_uncond_dataset = (
+                        float(sum(bool(x) for x in valid_cov_elements))
+                        / float(len(valid_cov_elements))
+                    )
                 else:
                     cov_uncond_dataset = float("nan")
 
                 if estimand_defined:
                     valid_decisions = [x for x in arr_validated if x is not None]
-                    val_rate_dataset = float(np.mean(valid_decisions)) if len(valid_decisions) else float("nan")
+                    val_rate_dataset = (
+                        float(np.mean(valid_decisions)) if len(valid_decisions) else float("nan")
+                    )
                 else:
                     val_rate_dataset = float("nan")
 
@@ -1444,23 +1398,35 @@ def execute_conditional_stability_audit(
                     "n_bootstrap_seeds": n_bootstrap_seeds,
                     "n_errors": cell_errors_count,
                     "n_insufficient_data": cell_insufficient_count,
+                    "n_invalid_contract": cell_contract_count,
                     "error_rate": float(cell_errors_count) / float(n_bootstrap_seeds),
-                    "point_estimate_mean": float(np.nanmean(np_pt)) if np.isfinite(np_pt).any() else float("nan"),
+                    "contract_violation_rate": float(cell_contract_count) / float(n_bootstrap_seeds),
+                    "point_estimate_mean": (
+                        float(np.nanmean(np_pt)) if np.isfinite(np_pt).any() else float("nan")
+                    ),
                     "point_estimate_sd_within_dataset": (
-                        float(np.nanstd(np_pt, ddof=1)) if np.isfinite(np_pt).sum() >= 2 else float("nan")
+                        float(np.nanstd(np_pt, ddof=1))
+                        if np.isfinite(np_pt).sum() >= 2 else float("nan")
                     ),
                     "ci_low_sd": (
-                        float(np.nanstd(np_low, ddof=1)) if np.isfinite(np_low).sum() >= 2 else float("nan")
+                        float(np.nanstd(np_low, ddof=1))
+                        if np.isfinite(np_low).sum() >= 2 else float("nan")
                     ),
                     "ci_high_sd": (
-                        float(np.nanstd(np_high, ddof=1)) if np.isfinite(np_high).sum() >= 2 else float("nan")
+                        float(np.nanstd(np_high, ddof=1))
+                        if np.isfinite(np_high).sum() >= 2 else float("nan")
                     ),
-                    "ci_width_mean": float(np.nanmean(np_w)) if np.isfinite(np_w).any() else float("nan"),
+                    "ci_width_mean": (
+                        float(np.nanmean(np_w)) if np.isfinite(np_w).any() else float("nan")
+                    ),
                     "ci_width_sd": (
-                        float(np.nanstd(np_w, ddof=1)) if np.isfinite(np_w).sum() >= 2 else float("nan")
+                        float(np.nanstd(np_w, ddof=1))
+                        if np.isfinite(np_w).sum() >= 2 else float("nan")
                     ),
                     "ci_availability_rate": float(np_avail.mean()) if len(np_avail) else float("nan"),
-                    "bootstrap_valid_rate_mean": float(np.nanmean(np_br)) if np.isfinite(np_br).any() else float("nan"),
+                    "bootstrap_valid_rate_mean": (
+                        float(np.nanmean(np_br)) if np.isfinite(np_br).any() else float("nan")
+                    ),
                     "coverage_unconditional": cov_uncond_dataset,
                     "validation_rate": val_rate_dataset,
                 })
@@ -1468,7 +1434,8 @@ def execute_conditional_stability_audit(
                 progress_counter += 1
                 if progress_counter % 25 == 0:
                     sys.stdout.write(
-                        f"[STABILITÉ] {progress_counter} cellules expérimentales (dataset x métrique) évaluées...\n"
+                        f"[STABILITÉ] {progress_counter} cellules expérimentales "
+                        f"(dataset x métrique) évaluées...\n"
                     )
                     sys.stdout.flush()
 
@@ -1480,15 +1447,7 @@ def execute_conditional_stability_audit(
 
 
 def summarize_stability_across_datasets(dataset_summary_df: pd.DataFrame) -> pd.DataFrame:
-    """Agrège la dispersion intra-dataset au niveau du scénario expérimental global."""
-    group_dimensions = [
-        "family",
-        "n",
-        "target_dz",
-        "missingness",
-        "metric",
-    ]
-
+    group_dimensions = ["family", "n", "target_dz", "missingness", "metric"]
     summary_records: List[Dict[str, Any]] = []
 
     for keys, group in dataset_summary_df.groupby(group_dimensions, dropna=False):
@@ -1506,13 +1465,18 @@ def summarize_stability_across_datasets(dataset_summary_df: pd.DataFrame) -> pd.
             "missingness": float(missingness),
             "metric": metric,
             "n_fixed_datasets": len(group),
-            "mean_within_dataset_point_sd": float(s_point_sd.mean()) if len(s_point_sd) else float("nan"),
-            "max_within_dataset_point_sd": float(s_point_sd.max()) if len(s_point_sd) else float("nan"),
+            "mean_within_dataset_point_sd": (
+                float(s_point_sd.mean()) if len(s_point_sd) else float("nan")
+            ),
+            "max_within_dataset_point_sd": (
+                float(s_point_sd.max()) if len(s_point_sd) else float("nan")
+            ),
             "mean_ci_low_sd": float(s_ci_low_sd.mean()) if len(s_ci_low_sd) else float("nan"),
             "mean_ci_high_sd": float(s_ci_high_sd.mean()) if len(s_ci_high_sd) else float("nan"),
             "mean_ci_width_sd": float(s_ci_width_sd.mean()) if len(s_ci_width_sd) else float("nan"),
             "mean_ci_availability_rate": float(group["ci_availability_rate"].mean()),
             "mean_error_rate": float(group["error_rate"].mean()),
+            "mean_contract_violation_rate": float(group["contract_violation_rate"].mean()),
             "mean_bootstrap_valid_rate": float(group["bootstrap_valid_rate_mean"].mean()),
             "mean_coverage_unconditional": float(group["coverage_unconditional"].mean()),
         })
@@ -1521,8 +1485,72 @@ def summarize_stability_across_datasets(dataset_summary_df: pd.DataFrame) -> pd.
 
 
 # ==============================================================================
-# PARTIE 4 : RAPPORT FORMEL, COMMAND-LINE INTERFACE ET ORCHESTRATEUR PRINCIPAL
+# RAPPORT : SECTION 5 OPÉRATIONNELLE + SECTION 6 PAR MÉTRIQUE (Correction D)
 # ==============================================================================
+
+def _compute_metric_block(details_df: pd.DataFrame, metric: str) -> Dict[str, Any]:
+    """
+    Calcule les statistiques inférentielles pour UNE métrique. Aucune
+    agrégation entre métriques n'est effectuée dans ce bloc.
+    """
+    subset = details_df.loc[details_df["metric"] == metric]
+    n_total = len(subset)
+    n_defined = int(subset["estimand_defined"].eq(True).sum())
+
+    n_ok = int(subset["status"].eq(SimulationStatus.OK.value).sum())
+    n_insufficient = int(subset["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum())
+    n_errors = int(subset["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
+    n_contract = int(subset["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum())
+
+    mask_ci = subset["ci_available"].fillna(False).astype(bool)
+    n_ci = int(mask_ci.sum())
+
+    series_cov_uncond = subset.loc[subset["estimand_defined"], "coverage"]
+    cov_uncond = (
+        float(series_cov_uncond.fillna(False).astype(bool).mean())
+        if n_defined > 0 else float("nan")
+    )
+
+    mask_cond = subset["estimand_defined"] & mask_ci
+    cov_cond = (
+        float(subset.loc[mask_cond, "coverage"].dropna().astype(bool).mean())
+        if mask_cond.sum() > 0 else float("nan")
+    )
+
+    mask_ok_defined = subset["estimand_defined"] & subset["status"].eq(SimulationStatus.OK.value)
+    series_pt_err = subset.loc[mask_ok_defined, "point_error"].dropna()
+    series_sq_err = subset.loc[mask_ok_defined, "squared_error"].dropna()
+    series_ci_width = subset.loc[mask_ci, "ci_width"].dropna()
+
+    bias_val = float(series_pt_err.mean()) if len(series_pt_err) else float("nan")
+    if len(series_sq_err) > 0:
+        mean_sq = float(series_sq_err.mean())
+        rmse_val = math.sqrt(mean_sq) if mean_sq >= 0.0 else float("nan")
+    else:
+        rmse_val = float("nan")
+
+    mean_ci_width = float(series_ci_width.mean()) if len(series_ci_width) else float("nan")
+    median_ci_width = float(series_ci_width.median()) if len(series_ci_width) else float("nan")
+
+    return {
+        "metric": metric,
+        "n_total": n_total,
+        "n_defined": n_defined,
+        "n_ok": n_ok,
+        "n_insufficient": n_insufficient,
+        "n_errors": n_errors,
+        "n_contract": n_contract,
+        "n_ci": n_ci,
+        "coverage_unconditional": cov_uncond,
+        "coverage_conditional": cov_cond,
+        "bias": bias_val,
+        "rmse": rmse_val,
+        "mean_ci_width": mean_ci_width,
+        "median_ci_width": median_ci_width,
+        "n_bias_samples": int(len(series_pt_err)),
+        "n_rmse_samples": int(len(series_sq_err)),
+    }
+
 
 def generate_comprehensive_audit_report(
     details_df: pd.DataFrame,
@@ -1531,7 +1559,6 @@ def generate_comprehensive_audit_report(
     workload: WorkloadTelemetry,
     args: argparse.Namespace,
 ) -> str:
-    """Génère le rapport textuel d'audit scientifique exhaustif."""
     lines: List[str] = []
 
     def p(text: str = "") -> None:
@@ -1559,6 +1586,9 @@ def generate_comprehensive_audit_report(
     p(f"Niveau nominal de confiance (1 - a) : {format_iso_ca_pct(CI_LEVEL, 1)}")
     p(f"Politique de gestion des NaN        : {NAN_POLICY}")
     p(f"Minimum valide par condition        : {MIN_VALID_PER_CONDITION}")
+    p("Seuils d'insuffisance (paires complètes minimales) :")
+    for m_name, m_pairs in MIN_COMPLETE_PAIRS_BY_METRIC.items():
+        p(f"  - {m_name:<28} : {m_pairs}")
     p()
 
     p("2. ESPACE EXPÉRIMENTAL AUDITÉ (DIMENSIONS FACTORIELLES)")
@@ -1587,64 +1617,71 @@ def generate_comprehensive_audit_report(
     p(f"TOTAL GLOBAL DE RÉÉCHANTILLONNAGES    : {format_iso_ca_int(workload.aggregate_bootstrap_resamples)}")
     p()
 
-    p("5. BILAN GLOBAL DES OBSERVATIONS ET PERFORMANCES INFERENTIELLES")
+    # (Correction D) Section 5 : uniquement des comptes opérationnels,
+    # aucune grandeur non commensurable (bias, RMSE) n'est agrégée ici.
+    p("5. BILAN OPÉRATIONNEL GLOBAL (TOUTES MÉTRIQUES CONFONDUES)")
     separator("-")
-    n_obs_total = len(details_df)
-    n_status_ok = int(details_df["status"].eq(SimulationStatus.OK.value).sum())
-    n_status_insufficient = int(details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum())
-    n_status_errors = int(details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
-    n_estimand_def = int(details_df["estimand_defined"].sum())
-    n_ci_available = int(details_df["ci_available"].fillna(False).astype(bool).sum())
-
-    series_cov_uncond = details_df.loc[details_df["estimand_defined"], "coverage"]
-    rate_cov_uncond = (
-        float(series_cov_uncond.fillna(False).astype(bool).mean())
-        if n_estimand_def > 0
-        else float("nan")
-    )
-
-    mask_cond = details_df["estimand_defined"] & details_df["ci_available"].fillna(False).astype(bool)
-    rate_cov_cond = (
-        float(details_df.loc[mask_cond, "coverage"].dropna().astype(bool).mean())
-        if mask_cond.sum() > 0
-        else float("nan")
-    )
-
-    series_pt_err = details_df.loc[
-        details_df["estimand_defined"] & details_df["status"].eq(SimulationStatus.OK.value),
-        "point_error",
-    ].dropna()
-
-    series_sq_err = details_df.loc[
-        details_df["estimand_defined"] & details_df["status"].eq(SimulationStatus.OK.value),
-        "squared_error",
-    ].dropna()
-
-    mean_bias_val = float(series_pt_err.mean()) if len(series_pt_err) else float("nan")
-    if len(series_sq_err) > 0:
-        mean_sq = float(series_sq_err.mean())
-        rmse_global = math.sqrt(mean_sq) if mean_sq >= 0.0 else float("nan")
+    if len(details_df) == 0:
+        p("Aucune cellule d'évaluation produite. Impossible d'établir un bilan.")
+        p()
     else:
-        rmse_global = float("nan")
+        n_obs_total = len(details_df)
+        n_status_ok = int(details_df["status"].eq(SimulationStatus.OK.value).sum())
+        n_status_insufficient = int(details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum())
+        n_status_errors = int(details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
+        n_status_contract = int(details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum())
+        n_estimand_def = int(details_df["estimand_defined"].sum())
+        n_ci_available = int(details_df["ci_available"].fillna(False).astype(bool).sum())
 
-    p(f"Cellules d'évaluation exécutées      : {format_iso_ca_int(n_obs_total)}")
-    p(f"Résultats V13.1 nominaux valides      : {format_iso_ca_int(n_status_ok)} ({format_iso_ca_pct(n_status_ok / n_obs_total)})")
-    p(f"Exclusions données insuffisantes (n<2): {format_iso_ca_int(n_status_insufficient)} ({format_iso_ca_pct(n_status_insufficient / n_obs_total)})")
-    p(f"Erreurs / Exceptions logicielles     : {format_iso_ca_int(n_status_errors)} ({format_iso_ca_pct(n_status_errors / n_obs_total)})")
-    p(f"Nombre d'estimands théoriques définis : {format_iso_ca_int(n_estimand_def)}")
-    p(f"Intervalles de confiance disponibles  : {format_iso_ca_int(n_ci_available)} ({format_iso_ca_pct(n_ci_available / n_estimand_def if n_estimand_def else 0)})")
-    p(f"Taux de couverture INCONDITIONNELLE   : {format_iso_ca_pct(rate_cov_uncond)}")
-    p(f"Taux de couverture CONDITIONNELLE     : {format_iso_ca_pct(rate_cov_cond)}")
-    p(f"Biais moyen d'estimation ponctuelle  : {format_iso_ca_float(mean_bias_val, 6)}")
-    p(f"RMSE (Erreur quadratique moyenne)     : {format_iso_ca_float(rmse_global, 6)}")
+        p(f"Cellules d'évaluation exécutées      : {format_iso_ca_int(n_obs_total)}")
+        p(f"Résultats V13.1 nominaux valides      : {format_iso_ca_int(n_status_ok)} "
+          f"({format_iso_ca_pct(n_status_ok / n_obs_total)})")
+        p(f"Exclusions données insuffisantes      : {format_iso_ca_int(n_status_insufficient)} "
+          f"({format_iso_ca_pct(n_status_insufficient / n_obs_total)})")
+        p(f"Erreurs d'exécution                   : {format_iso_ca_int(n_status_errors)} "
+          f"({format_iso_ca_pct(n_status_errors / n_obs_total)})")
+        p(f"Violations de contrat                 : {format_iso_ca_int(n_status_contract)} "
+          f"({format_iso_ca_pct(n_status_contract / n_obs_total)})")
+        p(f"Nombre d'estimands théoriques définis : {format_iso_ca_int(n_estimand_def)}")
+        p(f"Intervalles de confiance disponibles  : {format_iso_ca_int(n_ci_available)} "
+          f"({format_iso_ca_pct(n_ci_available / n_estimand_def if n_estimand_def else 0)})")
+        p()
+
+    # (Correction D) Section 6 : rapport par métrique, sans mélange d'échelles.
+    p("6. PERFORMANCES INFÉRENTIELLES STRATIFIÉES PAR MÉTRIQUE")
+    separator("-")
+    p("Le biais, le RMSE et la largeur d'IC ne sont pas agrégeables")
+    p("entre 'raw_mean_difference' et 'cohen_dz' : ces grandeurs sont")
+    p("exprimées dans des unités non commensurables. Les résultats sont")
+    p("donc présentés séparément pour chaque métrique.")
     p()
 
-    p("6. DIAGNOSTIC DE STABILITÉ CONDITIONNELLE DU BOOTSTRAP")
+    for metric_name in EFFECT_METRICS:
+        block = _compute_metric_block(details_df, metric_name)
+        p(f"--- Métrique : {metric_name} ---")
+        p(f"  Cellules évaluées            : {format_iso_ca_int(block['n_total'])}")
+        p(f"  Estimands définis            : {format_iso_ca_int(block['n_defined'])}")
+        p(f"  Résultats nominaux valides   : {format_iso_ca_int(block['n_ok'])}")
+        p(f"  Insuffisances                : {format_iso_ca_int(block['n_insufficient'])}")
+        p(f"  Erreurs d'exécution          : {format_iso_ca_int(block['n_errors'])}")
+        p(f"  Violations de contrat        : {format_iso_ca_int(block['n_contract'])}")
+        p(f"  Intervalles de confiance     : {format_iso_ca_int(block['n_ci'])}")
+        p(f"  Couverture inconditionnelle  : {format_iso_ca_pct(block['coverage_unconditional'])}")
+        p(f"  Couverture conditionnelle    : {format_iso_ca_pct(block['coverage_conditional'])}")
+        p(f"  Biais moyen d'estimation     : {format_iso_ca_float(block['bias'], 6)} "
+          f"(n = {format_iso_ca_int(block['n_bias_samples'])})")
+        p(f"  RMSE                         : {format_iso_ca_float(block['rmse'], 6)} "
+          f"(n = {format_iso_ca_int(block['n_rmse_samples'])})")
+        p(f"  Largeur moyenne IC           : {format_iso_ca_float(block['mean_ci_width'], 6)}")
+        p(f"  Largeur médiane IC           : {format_iso_ca_float(block['median_ci_width'], 6)}")
+        p()
+
+    p("7. DIAGNOSTIC DE STABILITÉ CONDITIONNELLE DU BOOTSTRAP")
     separator("-")
     if stability_summary_df is None:
-        p("L'audit de stabilité conditionnelle n'a pas été activé pour cette exécution (--no-stability).")
+        p("L'audit de stabilité conditionnelle n'a pas été activé (--no-stability).")
     elif stability_summary_df.empty:
-        p("L'audit de stabilité conditionnelle a été exécuté mais aucune donnée n'a pu être agrégée.")
+        p("L'audit de stabilité a été exécuté mais aucune donnée n'a pu être agrégée.")
     else:
         s_point_sd = stability_summary_df["max_within_dataset_point_sd"].dropna()
         max_pt_sd = float(s_point_sd.max()) if len(s_point_sd) else float("nan")
@@ -1654,30 +1691,38 @@ def generate_comprehensive_audit_report(
 
         p(f"Maximum de la SD intra-dataset de effect_value : {format_iso_ca_float(max_pt_sd, 8)}")
         if math.isfinite(max_pt_sd) and max_pt_sd < 1e-11:
-            p("  -> CONFORME : L'estimation ponctuelle est strictement invariante au seed bootstrap.")
+            p("  -> CONFORME : l'estimation ponctuelle est invariante au seed bootstrap.")
         else:
-            p("  -> ATTENTION : Dérive détectée dans l'estimation ponctuelle lors du bootstrap.")
+            p("  -> ATTENTION : dérive détectée dans l'estimation ponctuelle sous bootstrap.")
 
         p(f"Moyenne de la SD intra-dataset de la largeur IC : {format_iso_ca_float(mean_w_sd, 6)}")
-        p("  -> Mesure la sensibilité stochastique des percentiles bootstrap à taille n fixée.")
+        p("  -> Sensibilité stochastique des percentiles bootstrap à n fixée.")
     p()
 
-    p("7. TAXONOMIE COMPLÈTE DES ERREURS ET DES EXCLUSIONS MÉTHODOLOGIQUES")
+    p("8. TAXONOMIE COMPLÈTE DES ERREURS ET DES EXCLUSIONS")
     separator("-")
-    df_non_ok = details_df.loc[
-        details_df["status"].isin([SimulationStatus.EXECUTION_ERROR.value, SimulationStatus.INSUFFICIENT_DATA.value]),
-        ["status", "metric", "error_type", "error_message"],
-    ]
-
-    if df_non_ok.empty:
-        p("Aucune exception logicielle ni aucune exclusion d'échantillonnage n'a été recensée.")
+    if len(details_df) == 0:
+        p("Aucune observation disponible pour établir la taxonomie.")
     else:
-        counts = df_non_ok.value_counts().reset_index(name="occurrence_count")
-        for _, row in counts.iterrows():
-            p(
-                f"[{row['status']}] Métrique: {row['metric']} | Type: {row['error_type']} | "
-                f"Occurrences: {row['occurrence_count']} | Détail: {row['error_message']}"
-            )
+        df_non_ok = details_df.loc[
+            details_df["status"].isin([
+                SimulationStatus.EXECUTION_ERROR.value,
+                SimulationStatus.INSUFFICIENT_DATA.value,
+                SimulationStatus.INVALID_CONTRACT.value,
+            ]),
+            ["status", "metric", "error_type", "error_message"],
+        ]
+
+        if df_non_ok.empty:
+            p("Aucune erreur, insuffisance ni violation de contrat recensée.")
+        else:
+            counts = df_non_ok.value_counts().reset_index(name="occurrence_count")
+            for _, row in counts.iterrows():
+                p(
+                    f"[{row['status']}] Métrique: {row['metric']} | "
+                    f"Type: {row['error_type']} | Occurrences: {row['occurrence_count']} | "
+                    f"Détail: {row['error_message']}"
+                )
     p()
 
     separator("=")
@@ -1687,6 +1732,10 @@ def generate_comprehensive_audit_report(
 
     return "\n".join(lines)
 
+
+# ==============================================================================
+# ÉCRITURE DES ARTÉFACTS
+# ==============================================================================
 
 def write_complete_audit_artifacts(
     output_directory: Path,
@@ -1699,36 +1748,47 @@ def write_complete_audit_artifacts(
     report_text: str,
     write_detailed_csv: bool,
 ) -> None:
-    """Enregistre de manière ordonnée et atomique tous les artéfacts d'audit."""
     output_directory.mkdir(parents=True, exist_ok=True)
 
     if write_detailed_csv:
-        details_path = output_directory / f"{file_prefix}_details.csv"
-        details_df.to_csv(details_path, index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT)
+        details_df.to_csv(
+            output_directory / f"{file_prefix}_details.csv",
+            index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT,
+        )
 
-    summary_path = output_directory / f"{file_prefix}_summary.csv"
-    summary_df.to_csv(summary_path, index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT)
+    summary_df.to_csv(
+        output_directory / f"{file_prefix}_summary.csv",
+        index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT,
+    )
 
     if stability_details_df is not None:
-        stab_det_path = output_directory / f"{file_prefix}_stability_details.csv"
-        stability_details_df.to_csv(stab_det_path, index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT)
+        stability_details_df.to_csv(
+            output_directory / f"{file_prefix}_stability_details.csv",
+            index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT,
+        )
 
     if stability_dataset_summary_df is not None:
-        stab_ds_path = output_directory / f"{file_prefix}_stability_dataset_summary.csv"
         stability_dataset_summary_df.to_csv(
-            stab_ds_path, index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT
+            output_directory / f"{file_prefix}_stability_dataset_summary.csv",
+            index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT,
         )
 
     if stability_summary_df is not None:
-        stab_sum_path = output_directory / f"{file_prefix}_stability_summary.csv"
-        stability_summary_df.to_csv(stab_sum_path, index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT)
+        stability_summary_df.to_csv(
+            output_directory / f"{file_prefix}_stability_summary.csv",
+            index=False, encoding=FILE_ENCODING, float_format=CSV_FLOAT_FORMAT,
+        )
 
-    report_path = output_directory / f"{file_prefix}_report.txt"
-    report_path.write_text(report_text, encoding=FILE_ENCODING)
+    (output_directory / f"{file_prefix}_report.txt").write_text(
+        report_text, encoding=FILE_ENCODING,
+    )
 
+
+# ==============================================================================
+# CAMPAGNE MONTE CARLO
+# ==============================================================================
 
 def execute_monte_carlo_campaign(args: argparse.Namespace) -> pd.DataFrame:
-    """Exécute l'ensemble de la campagne Monte Carlo sur les 288 scénarios."""
     collected_rows: List[SimulationResultRow] = []
     total_scenarios = get_total_scenario_count()
     total_sim_units = total_scenarios * args.n_simulations
@@ -1739,7 +1799,8 @@ def execute_monte_carlo_campaign(args: argparse.Namespace) -> pd.DataFrame:
         sys.stdout.write(
             f"\n[SCÉNARIO {scenario.scenario_index + 1:03d} / {total_scenarios:03d}] "
             f"Famille={scenario.family:<12} | n={scenario.n:02d} | "
-            f"target_dz={scenario.target_dz:.2f} | missingness={format_iso_ca_pct(scenario.missingness, 0)}\n"
+            f"target_dz={scenario.target_dz:.2f} | "
+            f"missingness={format_iso_ca_pct(scenario.missingness, 0)}\n"
         )
         sys.stdout.flush()
 
@@ -1771,90 +1832,145 @@ def execute_monte_carlo_campaign(args: argparse.Namespace) -> pd.DataFrame:
     return pd.DataFrame([row.to_dict() for row in collected_rows])
 
 
+# ==============================================================================
+# CLI
+# ==============================================================================
+
 def parse_command_line_arguments() -> argparse.ArgumentParser:
-    """Construit l'analyseur d'arguments CLI de l'audit."""
     parser = argparse.ArgumentParser(
         description="Audit Monte Carlo Industriel de la Validation Statistique V13.1."
     )
     parser.add_argument(
-        "--n-simulations",
-        type=int,
-        default=DEFAULT_N_SIMULATIONS,
+        "--n-simulations", type=int, default=DEFAULT_N_SIMULATIONS,
         help=f"Nombre de simulations indépendantes par scénario (défaut : {DEFAULT_N_SIMULATIONS}).",
     )
     parser.add_argument(
-        "--n-bootstrap",
-        type=int,
-        default=DEFAULT_N_BOOTSTRAP,
+        "--n-bootstrap", type=int, default=DEFAULT_N_BOOTSTRAP,
         help=f"Nombre de réplications bootstrap par appel V13.1 (défaut : {DEFAULT_N_BOOTSTRAP}, min {MIN_AUDIT_BOOTSTRAP}).",
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=DEFAULT_SEED,
+        "--seed", type=int, default=DEFAULT_SEED,
         help=f"Graine pseudo-aléatoire maîtresse (défaut : {DEFAULT_SEED}).",
     )
     parser.add_argument(
-        "--prefix",
-        type=str,
-        default="audit_monte_carlo2_v13_1",
+        "--prefix", type=str, default="audit_monte_carlo2_v13_1",
         help="Préfixe nominatif des artéfacts en sortie.",
     )
     parser.add_argument(
-        "--output-dir",
-        type=str,
-        default=".",
+        "--output-dir", type=str, default=".",
         help="Répertoire cible d'enregistrement des résultats.",
     )
     parser.add_argument(
-        "--no-stability",
-        action="store_true",
+        "--no-stability", action="store_true",
         help="Désactive l'audit de stabilité conditionnelle.",
     )
     parser.add_argument(
-        "--stability-datasets",
-        type=int,
-        default=DEFAULT_N_STABILITY_DATASETS,
-        help=f"Nombre de jeux de données fixes par scénario pour la stabilité (défaut : {DEFAULT_N_STABILITY_DATASETS}).",
+        "--stability-datasets", type=int, default=DEFAULT_N_STABILITY_DATASETS,
+        help=f"Nombre de jeux fixes par scénario (défaut : {DEFAULT_N_STABILITY_DATASETS}).",
     )
     parser.add_argument(
-        "--stability-bootstrap-seeds",
-        type=int,
-        default=DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS,
-        help=f"Nombre de graines bootstrap par jeu fixé pour la stabilité (défaut : {DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS}).",
+        "--stability-bootstrap-seeds", type=int, default=DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS,
+        help=f"Nombre de graines bootstrap par jeu fixé (défaut : {DEFAULT_N_STABILITY_BOOTSTRAP_SEEDS}).",
     )
     parser.add_argument(
-        "--force-large",
-        action="store_true",
-        help="Dépasse la limite de sécurité sur la charge combinatoire totale de rééchantillonnage.",
+        "--force-large", action="store_true",
+        help="Dépasse la limite de sécurité sur la charge combinatoire.",
     )
     parser.add_argument(
-        "--no-details",
-        action="store_true",
-        help="Désactive l'écriture du CSV détaillé de la campagne Monte Carlo (économie d'espace disque).",
+        "--no-details", action="store_true",
+        help="Désactive l'écriture du CSV détaillé.",
     )
     return parser
 
 
 def validate_input_parameters(args: argparse.Namespace) -> None:
-    """Valide la cohérence des arguments de la ligne de commande."""
     if args.n_simulations < 1:
-        raise ValueError(f"Le paramètre --n-simulations doit être >= 1. Reçu : {args.n_simulations}")
+        raise ValueError(f"--n-simulations doit être >= 1. Reçu : {args.n_simulations}")
     if args.n_bootstrap < MIN_AUDIT_BOOTSTRAP:
         raise ValueError(
-            f"Le paramètre --n-bootstrap doit être >= {MIN_AUDIT_BOOTSTRAP} (exigence du moteur V13.1). "
-            f"Reçu : {args.n_bootstrap}"
+            f"--n-bootstrap doit être >= {MIN_AUDIT_BOOTSTRAP}. Reçu : {args.n_bootstrap}"
         )
     if args.stability_datasets < 1:
-        raise ValueError(f"Le paramètre --stability-datasets doit être >= 1. Reçu : {args.stability_datasets}")
+        raise ValueError(f"--stability-datasets doit être >= 1. Reçu : {args.stability_datasets}")
     if args.stability_bootstrap_seeds < 1:
         raise ValueError(
-            f"Le paramètre --stability-bootstrap-seeds doit être >= 1. Reçu : {args.stability_bootstrap_seeds}"
+            f"--stability-bootstrap-seeds doit être >= 1. Reçu : {args.stability_bootstrap_seeds}"
         )
 
 
+# ==============================================================================
+# VERDICT DE FIN D'AUDIT (Correction A)
+# ==============================================================================
+
+def compute_audit_verdict(details_df: pd.DataFrame) -> Tuple[int, str]:
+    """
+    (Correction A) Calcule un verdict fondé sur les résultats observés.
+
+    Politique :
+      - Exit code 1 : campagne vide, aucune cellule OK, ou au moins une
+        violation de contrat détectée (défaillance de l'interface V13.1).
+      - Exit code 0 : campagne nominalement exécutable ; les erreurs
+        d'exécution et les insuffisances (attendues en stress-test) sont
+        signalées comme avertissements.
+
+    Cette fonction ne modifie rien et n'écrit aucun artéfact.
+    """
+    n_total = int(len(details_df))
+    if n_total == 0:
+        return (1, "AUDIT ÉCHOUÉ : aucun résultat produit (DataFrame vide).")
+
+    n_ok = int(details_df["status"].eq(SimulationStatus.OK.value).sum())
+    n_insufficient = int(details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum())
+    n_errors = int(details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
+    n_contract = int(details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum())
+
+    if n_contract > 0:
+        return (
+            1,
+            (
+                f"AUDIT ÉCHOUÉ : {format_iso_ca_int(n_contract)} violation(s) de contrat "
+                f"détectée(s) sur {format_iso_ca_int(n_total)} cellules. "
+                "L'interface V13.1 ne respecte pas le contrat formel attendu."
+            ),
+        )
+
+    if n_ok == 0:
+        return (
+            1,
+            (
+                f"AUDIT ÉCHOUÉ : aucun résultat nominalement valide sur "
+                f"{format_iso_ca_int(n_total)} cellules "
+                f"({format_iso_ca_int(n_errors)} erreur(s), "
+                f"{format_iso_ca_int(n_insufficient)} insuffisance(s))."
+            ),
+        )
+
+    if n_errors > 0:
+        return (
+            0,
+            (
+                f"AUDIT ACHEVÉ AVEC AVERTISSEMENTS : {format_iso_ca_int(n_ok)} succès, "
+                f"{format_iso_ca_int(n_errors)} erreur(s) d'exécution, "
+                f"{format_iso_ca_int(n_insufficient)} insuffisance(s) attendue(s), "
+                f"0 violation de contrat."
+            ),
+        )
+
+    return (
+        0,
+        (
+            f"AUDIT ACHEVÉ AVEC SUCCÈS : {format_iso_ca_int(n_ok)} succès, "
+            f"{format_iso_ca_int(n_insufficient)} insuffisance(s) attendue(s), "
+            f"0 erreur, 0 violation de contrat."
+        ),
+    )
+
+
+# ==============================================================================
+# POINT D'ENTRÉE PRINCIPAL
+# ==============================================================================
+
 def main() -> int:
-    """Point d'entrée exécutable principal de l'audit."""
     parser = parse_command_line_arguments()
     args = parser.parse_args()
 
@@ -1873,16 +1989,19 @@ def main() -> int:
             n_stability_datasets=args.stability_datasets,
             n_stability_seeds=args.stability_bootstrap_seeds,
         )
-
         workload.display_cli_summary()
 
-        if workload.aggregate_bootstrap_resamples > MAX_ESTIMATED_BOOTSTRAP_RESAMPLES and not args.force_large:
+        if (
+            workload.aggregate_bootstrap_resamples > MAX_ESTIMATED_BOOTSTRAP_RESAMPLES
+            and not args.force_large
+        ):
             sys.stderr.write(
-                "\n[SÉCURITÉ] Exécution bloquée par le garde-fou de volumétrie stochastique.\n"
-                f"Cette configuration requiert {format_iso_ca_int(workload.aggregate_bootstrap_resamples)} "
-                "rééchantillonnages bootstrap, ce qui dépasse le plafond de sécurité "
-                f"({format_iso_ca_int(MAX_ESTIMATED_BOOTSTRAP_RESAMPLES)}).\n"
-                "Ajoutez le drapeau --force-large à votre commande pour exécuter explicitement cette charge.\n\n"
+                "\n[SÉCURITÉ] Exécution bloquée par le garde-fou de volumétrie.\n"
+                f"Configuration requise : "
+                f"{format_iso_ca_int(workload.aggregate_bootstrap_resamples)} "
+                f"rééchantillonnages bootstrap > "
+                f"{format_iso_ca_int(MAX_ESTIMATED_BOOTSTRAP_RESAMPLES)}.\n"
+                "Ajoutez --force-large pour exécuter explicitement cette charge.\n\n"
             )
             return 2
 
@@ -1933,24 +2052,25 @@ def main() -> int:
             write_detailed_csv=not args.no_details,
         )
 
+        # (Correction A) Verdict fondé sur les résultats observés
+        exit_code, verdict_message = compute_audit_verdict(details_df)
+
         sys.stdout.write("\n" + "=" * 80 + "\n")
-        sys.stdout.write("AUDIT SCIENTIFIQUE ACHEVÉ AVEC SUCCÈS\n")
+        sys.stdout.write(verdict_message + "\n")
         sys.stdout.write("=" * 80 + "\n")
         sys.stdout.write(f"Répertoire cible : {output_path.resolve()}\n")
         if not args.no_details:
             sys.stdout.write(f"  - Détails Monte Carlo       : {args.prefix}_details.csv\n")
         sys.stdout.write(f"  - Synthèse Monte Carlo      : {args.prefix}_summary.csv\n")
-
         if stability_enabled:
             sys.stdout.write(f"  - Détails Stabilité         : {args.prefix}_stability_details.csv\n")
             sys.stdout.write(f"  - Stabilité par dataset     : {args.prefix}_stability_dataset_summary.csv\n")
             sys.stdout.write(f"  - Synthèse Stabilité        : {args.prefix}_stability_summary.csv\n")
-
         sys.stdout.write(f"  - Rapport Scientifique      : {args.prefix}_report.txt\n")
         sys.stdout.write("=" * 80 + "\n\n")
 
         print(report_text)
-        return 0
+        return exit_code
 
     except KeyboardInterrupt:
         sys.stderr.write("\n[INTERRUPTION] Audit interrompu par l'utilisateur.\n")
