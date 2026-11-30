@@ -4,7 +4,7 @@
 # AUDIT MONTE CARLO INDUSTRIEL DE LA VALIDATION STATISTIQUE V13.1
 # ==============================================================================
 #
-# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 4)
+# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 5)
 # Référence normative  : plasticity_v13_1.__version__ == "13.1"
 #
 # CORRECTIONS INTÉGRÉES DANS CETTE RÉVISION :
@@ -21,11 +21,13 @@
 # (E) Verdict final intégrant les erreurs et violations de contrat
 #     observées lors de l'audit de stabilité conditionnelle.
 # (F) Validation sémantique approfondie du schéma V13.1 :
-#     effect_metric cohérent, effect_value numérique, ci_available
-#     strictement booléen, bornes d'IC finies et ordonnées,
-#     validation stricte des compteurs bootstrap (non booléens, scalaires
-#     numériques réels, finis, entiers >= 0, n_bootstrap_valid <=
-#     n_bootstrap_requested).
+#     effect_metric cohérent, validation conditionnelle de effect_value
+#     (booléens refusés ; fini exigé quand l'estimand est défini),
+#     ci_available strictement booléen, bornes d'IC finies et ordonnées,
+#     validation stricte des compteurs bootstrap.
+# (G) Verdict calculé en amont et inclus dans le rapport écrit sur disque,
+#     et distinction explicite entre volumétrie théorique prévue et
+#     mesures exécutées.
 # ==============================================================================
 
 from __future__ import annotations
@@ -385,6 +387,7 @@ def validate_v13_runtime_environment() -> None:
 def validate_v13_result_schema(
     result: Mapping[str, Any],
     expected_metric: Optional[str] = None,
+    estimand_defined: Optional[bool] = None,
 ) -> None:
     """
     (Correction F) Validation structurelle ET sémantique du dictionnaire
@@ -393,7 +396,9 @@ def validate_v13_result_schema(
     Contrôles effectués :
       - présence de toutes les clés REQUIRED_RESULT_KEYS ;
       - cohérence de `effect_metric` avec la métrique demandée ;
-      - `effect_value` numérique (None toléré comme NaN) ;
+      - `effect_value` : booléens toujours refusés ; valeur finie exigée
+        lorsque `estimand_defined is True` ; non-finie / None tolérée
+        uniquement lorsque `estimand_defined is False` ;
       - `ci_available` strictement booléen (tolérance 0/1) ;
       - si `ci_available` : bornes finies, ordonnées et `effect_value` fini ;
       - validation stricte des compteurs bootstrap `n_bootstrap_requested` et
@@ -425,18 +430,30 @@ def validate_v13_result_schema(
                 f"{expected_metric!r}, reçu {reported_metric!r}."
             )
 
-    # 2. effect_value numérique (None toléré comme NaN pour estimand indéfini)
+    # 2. Validation conditionnelle de effect_value
     raw_effect = result.get("effect_value")
+    if isinstance(raw_effect, (bool, np.bool_)):
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] effect_value ne peut pas être booléen : "
+            f"{raw_effect!r} ({type(raw_effect).__name__})."
+        )
+
+    numeric_types = (int, float, np.integer, np.floating)
     if raw_effect is None:
         effect_value = float("nan")
+    elif isinstance(raw_effect, numeric_types):
+        effect_value = float(raw_effect)
     else:
-        try:
-            effect_value = float(raw_effect)
-        except (TypeError, ValueError):
-            raise V13ContractViolation(
-                f"[SCHEMA_ERROR] effect_value non numérique : "
-                f"{raw_effect!r} ({type(raw_effect).__name__})."
-            )
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] effect_value non numérique : "
+            f"{raw_effect!r} ({type(raw_effect).__name__})."
+        )
+
+    if estimand_defined is True and not math.isfinite(effect_value):
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] effect_value non fini alors que l'estimand est défini : "
+            f"{effect_value!r}."
+        )
 
     # 3. ci_available strictement booléen (tolérance 0/1 pour sérialisation)
     raw_ci_avail = result.get("ci_available")
@@ -491,8 +508,6 @@ def validate_v13_result_schema(
         )
 
     # Accepter uniquement les scalaires numériques réels.
-    numeric_types = (int, float, np.integer, np.floating)
-
     if not isinstance(raw_req, numeric_types):
         raise V13ContractViolation(
             "[SCHEMA_ERROR] n_bootstrap_requested doit être numérique : "
@@ -859,7 +874,11 @@ def run_single_simulation_cell(
                 seed=bootstrap_seed,
             )
 
-            validate_v13_result_schema(v13_result, expected_metric=metric_name)
+            validate_v13_result_schema(
+                v13_result,
+                expected_metric=metric_name,
+                estimand_defined=estimand_is_defined,
+            )
 
             point_est = safe_float(v13_result.get("effect_value"))
             ci_low_val = safe_float(v13_result.get("ci_low"))
@@ -983,24 +1002,24 @@ class WorkloadTelemetry:
     def display_cli_summary(self) -> None:
         print()
         print("=" * 80)
-        print("ÉVALUATION PRÉDICTIVE DE LA CHARGE STOCHASTIQUE (AUDIT PROTOCOL)")
+        print("ÉVALUATION PRÉDICTIVE DE LA CHARGE STOCHASTIQUE THÉORIQUE (AUDIT PROTOCOL)")
         print("=" * 80)
         print(f"Scénarios factoriels audités          : {format_iso_ca_int(self.total_scenarios)}")
         print(f"Simulations par cellule (Monte Carlo) : {format_iso_ca_int(self.n_simulations_per_scenario)}")
         print(f"Réplications bootstrap par appel      : {format_iso_ca_int(self.n_bootstrap_replications)}")
         print("-" * 80)
-        print(f"Appels V13.1 [Campagne Monte Carlo]   : {format_iso_ca_int(self.mc_validation_calls)}")
-        print(f"Rééchantillonnages [Monte Carlo]      : {format_iso_ca_int(self.mc_bootstrap_resamples)}")
+        print(f"Appels V13.1 prévus [Monte Carlo]     : {format_iso_ca_int(self.mc_validation_calls)}")
+        print(f"Rééchantillonnages prévus [MC]        : {format_iso_ca_int(self.mc_bootstrap_resamples)}")
         print("-" * 80)
         print(f"Audit de Stabilité activé             : {'OUI' if self.stability_enabled else 'NON'}")
         if self.stability_enabled:
             print(f"  - Datasets fixes par scénario       : {format_iso_ca_int(self.stability_datasets)}")
             print(f"  - Graines bootstrap par dataset     : {format_iso_ca_int(self.stability_bootstrap_seeds)}")
-            print(f"  - Appels V13.1 [Stabilité]          : {format_iso_ca_int(self.stability_validation_calls)}")
-            print(f"  - Rééchantillonnages [Stabilité]    : {format_iso_ca_int(self.stability_bootstrap_resamples)}")
+            print(f"  - Appels V13.1 prévus [Stabilité]   : {format_iso_ca_int(self.stability_validation_calls)}")
+            print(f"  - Rééchantillonnages prévus [Stab.] : {format_iso_ca_int(self.stability_bootstrap_resamples)}")
         print("-" * 80)
-        print(f"TOTAL GLOBAL D'APPELS V13.1           : {format_iso_ca_int(self.aggregate_validation_calls)}")
-        print(f"TOTAL GLOBAL DE RÉÉCHANTILLONNAGES    : {format_iso_ca_int(self.aggregate_bootstrap_resamples)}")
+        print(f"TOTAL GLOBAL D'APPELS V13.1 PRÉVUS    : {format_iso_ca_int(self.aggregate_validation_calls)}")
+        print(f"TOTAL GLOBAL RÉÉCHANTILLONNAGES PRÉVUS: {format_iso_ca_int(self.aggregate_bootstrap_resamples)}")
         print("=" * 80)
         print()
 
@@ -1353,7 +1372,11 @@ def execute_conditional_stability_audit(
                             seed=b_seed,
                         )
 
-                        validate_v13_result_schema(v13_res, expected_metric=metric_name)
+                        validate_v13_result_schema(
+                            v13_res,
+                            expected_metric=metric_name,
+                            estimand_defined=estimand_defined,
+                        )
 
                         pt_val = safe_float(v13_res.get("effect_value"))
                         low_val = safe_float(v13_res.get("ci_low"))
@@ -1681,6 +1704,7 @@ def generate_comprehensive_audit_report(
     stability_summary_df: Optional[pd.DataFrame],
     workload: WorkloadTelemetry,
     args: argparse.Namespace,
+    verdict_message: Optional[str] = None,
 ) -> str:
     lines: List[str] = []
 
@@ -1696,6 +1720,12 @@ def generate_comprehensive_audit_report(
     p("VALIDATION DU CONTRAT STATISTIQUE PLASTICITY V13.1")
     separator("=")
     p()
+
+    if verdict_message is not None:
+        p("VERDICT FINAL D'AUDIT")
+        separator("-")
+        p(verdict_message)
+        p()
 
     p("1. SPÉCIFICATIONS NORMATIVES DU PROTOCOLE")
     separator("-")
@@ -1729,15 +1759,16 @@ def generate_comprehensive_audit_report(
         p(f"Métrique : {m_name:<28} | Seuil critique : {format_iso_ca_float(m_thresh, 4)}")
     p()
 
-    p("4. VOLUMÉTRIE STOCHASTIQUE DE CALCUL RÉALISÉE")
+    p("4. VOLUMÉTRIE STOCHASTIQUE DE CALCUL THÉORIQUE (PRÉVUE)")
     separator("-")
-    p(f"Nombre total de scénarios factoriels  : {format_iso_ca_int(workload.total_scenarios)}")
-    p(f"Appels V13.1 [Campagne Monte Carlo]   : {format_iso_ca_int(workload.mc_validation_calls)}")
-    p(f"Rééchantillonnages [Monte Carlo]      : {format_iso_ca_int(workload.mc_bootstrap_resamples)}")
-    p(f"Appels V13.1 [Audit de Stabilité]     : {format_iso_ca_int(workload.stability_validation_calls)}")
-    p(f"Rééchantillonnages [Stabilité]        : {format_iso_ca_int(workload.stability_bootstrap_resamples)}")
-    p(f"TOTAL GLOBAL D'APPELS V13.1 EXÉCUTÉS  : {format_iso_ca_int(workload.aggregate_validation_calls)}")
-    p(f"TOTAL GLOBAL DE RÉÉCHANTILLONNAGES    : {format_iso_ca_int(workload.aggregate_bootstrap_resamples)}")
+    p("Valeurs théoriques prévues avant filtrage des données insuffisantes ou erreurs.")
+    p(f"Nombre total de scénarios factoriels   : {format_iso_ca_int(workload.total_scenarios)}")
+    p(f"Appels V13.1 prévus [Monte Carlo]      : {format_iso_ca_int(workload.mc_validation_calls)}")
+    p(f"Rééchantillonnages prévus [MC]         : {format_iso_ca_int(workload.mc_bootstrap_resamples)}")
+    p(f"Appels V13.1 prévus [Stabilité]        : {format_iso_ca_int(workload.stability_validation_calls)}")
+    p(f"Rééchantillonnages prévus [Stabilité]  : {format_iso_ca_int(workload.stability_bootstrap_resamples)}")
+    p(f"TOTAL GLOBAL D'APPELS V13.1 PRÉVUS     : {format_iso_ca_int(workload.aggregate_validation_calls)}")
+    p(f"TOTAL GLOBAL RÉÉCHANTILLONNAGES PRÉVUS : {format_iso_ca_int(workload.aggregate_bootstrap_resamples)}")
     p()
 
     p("5. BILAN OPÉRATIONNEL GLOBAL (TOUTES MÉTRIQUES CONFONDUES)")
@@ -1847,6 +1878,12 @@ def generate_comprehensive_audit_report(
                     f"Détail: {row['error_message']}"
                 )
     p()
+
+    if verdict_message is not None:
+        p("9. DÉCISION FINALE D'AUDIT")
+        separator("-")
+        p(verdict_message)
+        p()
 
     separator("=")
     p("FIN DU RAPPORT SCIENTIFIQUE D'AUDIT")
@@ -2219,12 +2256,18 @@ def main() -> int:
                 n_bootstrap_seeds=args.stability_bootstrap_seeds,
             )
 
+        # (Correction G) Verdict calculé avant génération et écriture du rapport
+        exit_code, verdict_message = compute_audit_verdict(
+            details_df, stability_details_df,
+        )
+
         report_text = generate_comprehensive_audit_report(
             details_df=details_df,
             summary_df=summary_df,
             stability_summary_df=stability_summary_df,
             workload=workload,
             args=args,
+            verdict_message=verdict_message,
         )
 
         write_complete_audit_artifacts(
@@ -2237,11 +2280,6 @@ def main() -> int:
             stability_summary_df=stability_summary_df,
             report_text=report_text,
             write_detailed_csv=not args.no_details,
-        )
-
-        # (Corrections A et E) Verdict fondé sur MC + stabilité
-        exit_code, verdict_message = compute_audit_verdict(
-            details_df, stability_details_df,
         )
 
         sys.stdout.write("\n" + "=" * 80 + "\n")
