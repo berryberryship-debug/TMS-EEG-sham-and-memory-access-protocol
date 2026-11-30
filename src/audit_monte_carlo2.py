@@ -4,7 +4,7 @@
 # AUDIT MONTE CARLO INDUSTRIEL DE LA VALIDATION STATISTIQUE V13.1
 # ==============================================================================
 #
-# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 3)
+# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 4)
 # Référence normative  : plasticity_v13_1.__version__ == "13.1"
 #
 # CORRECTIONS INTÉGRÉES DANS CETTE RÉVISION :
@@ -23,7 +23,9 @@
 # (F) Validation sémantique approfondie du schéma V13.1 :
 #     effect_metric cohérent, effect_value numérique, ci_available
 #     strictement booléen, bornes d'IC finies et ordonnées,
-#     n_bootstrap_valid <= n_bootstrap_requested, etc.
+#     validation stricte des compteurs bootstrap (non booléens, scalaires
+#     numériques réels, finis, entiers >= 0, n_bootstrap_valid <=
+#     n_bootstrap_requested).
 # ==============================================================================
 
 from __future__ import annotations
@@ -394,7 +396,9 @@ def validate_v13_result_schema(
       - `effect_value` numérique (None toléré comme NaN) ;
       - `ci_available` strictement booléen (tolérance 0/1) ;
       - si `ci_available` : bornes finies, ordonnées et `effect_value` fini ;
-      - `n_bootstrap_valid` entre 0 et `n_bootstrap_requested` inclus.
+      - validation stricte des compteurs bootstrap `n_bootstrap_requested` et
+        `n_bootstrap_valid` : non booléens, scalaires numériques réels, finis,
+        entiers positifs ou nuls, et `n_bootstrap_valid <= n_bootstrap_requested`.
 
     Toute violation lève V13ContractViolation, distincte d'une erreur runtime.
     """
@@ -471,31 +475,71 @@ def validate_v13_result_schema(
                 f"{effect_value!r}."
             )
 
-    # 5. Cohérence n_bootstrap_requested >= n_bootstrap_valid >= 0
+    # 5. Cohérence stricte des compteurs bootstrap
     raw_req = result.get("n_bootstrap_requested")
     raw_val = result.get("n_bootstrap_valid")
-    try:
-        n_req = float(raw_req)
-    except (TypeError, ValueError):
+
+    # Les booléens ne sont pas des compteurs numériques valides.
+    if isinstance(raw_req, (bool, np.bool_)):
         raise V13ContractViolation(
-            f"[SCHEMA_ERROR] n_bootstrap_requested non numérique : {raw_req!r}."
+            "[SCHEMA_ERROR] n_bootstrap_requested ne peut pas être booléen."
         )
-    try:
-        n_val = float(raw_val)
-    except (TypeError, ValueError):
+
+    if isinstance(raw_val, (bool, np.bool_)):
         raise V13ContractViolation(
-            f"[SCHEMA_ERROR] n_bootstrap_valid non numérique : {raw_val!r}."
+            "[SCHEMA_ERROR] n_bootstrap_valid ne peut pas être booléen."
         )
-    if math.isfinite(n_req) and math.isfinite(n_val):
-        if n_val < 0.0:
-            raise V13ContractViolation(
-                f"[SCHEMA_ERROR] n_bootstrap_valid négatif : {n_val!r}."
-            )
-        if n_val > n_req:
-            raise V13ContractViolation(
-                f"[SCHEMA_ERROR] n_bootstrap_valid ({n_val!r}) > "
-                f"n_bootstrap_requested ({n_req!r})."
-            )
+
+    # Accepter uniquement les scalaires numériques réels.
+    numeric_types = (int, float, np.integer, np.floating)
+
+    if not isinstance(raw_req, numeric_types):
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_requested doit être numérique : "
+            f"{raw_req!r}."
+        )
+
+    if not isinstance(raw_val, numeric_types):
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_valid doit être numérique : "
+            f"{raw_val!r}."
+        )
+
+    n_req = float(raw_req)
+    n_val = float(raw_val)
+
+    # Les compteurs doivent être finis.
+    if not math.isfinite(n_req):
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_requested doit être fini : "
+            f"{n_req!r}."
+        )
+
+    if not math.isfinite(n_val):
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_valid doit être fini : "
+            f"{n_val!r}."
+        )
+
+    # Un compteur doit être un entier positif ou nul.
+    if n_req < 0.0 or not n_req.is_integer():
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_requested doit être un entier "
+            f"positif ou nul : {n_req!r}."
+        )
+
+    if n_val < 0.0 or not n_val.is_integer():
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_valid doit être un entier "
+            f"positif ou nul : {n_val!r}."
+        )
+
+    # Le nombre de réplications valides ne peut dépasser le nombre demandé.
+    if n_val > n_req:
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] n_bootstrap_valid "
+            f"({n_val!r}) > n_bootstrap_requested ({n_req!r})."
+        )
 
 
 # ==============================================================================
