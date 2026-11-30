@@ -1,4 +1,3 @@
-
 # plasticity_v13_1.py
 # Version V13.1 — Validation statistique de la manipulation de plasticité
 
