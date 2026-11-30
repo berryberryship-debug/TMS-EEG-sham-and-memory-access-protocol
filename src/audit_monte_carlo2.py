@@ -4,13 +4,14 @@
 # AUDIT MONTE CARLO INDUSTRIEL DE LA VALIDATION STATISTIQUE V13.1
 # ==============================================================================
 #
-# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 5)
+# Version du protocole : V13.1-MC-AUDIT-INDUSTRIAL-SUITE (rév. 6)
 # Référence normative  : plasticity_v13_1.__version__ == "13.1"
 #
 # CORRECTIONS INTÉGRÉES DANS CETTE RÉVISION :
 # (A) Verdict de fin d'audit fondé sur les résultats observés (OK,
 #     insuffisances, erreurs, violations de contrat) ET sur la
-#     disponibilité effective des intervalles de confiance.
+#     disponibilité effective des intervalles de confiance, incluant un
+#     avertissement explicite si l'audit de stabilité est activé mais vide.
 # (B) Statut INVALID_CONTRACT distinct du statut EXECUTION_ERROR,
 #     propagé depuis prepare_paired_data() et validate_manipulation().
 # (C) Seuil d'insuffisance unifié à DEUX paires complètes pour les deux
@@ -23,11 +24,12 @@
 # (F) Validation sémantique approfondie du schéma V13.1 :
 #     effect_metric cohérent, validation conditionnelle de effect_value
 #     (booléens refusés ; fini exigé quand l'estimand est défini),
-#     ci_available strictement booléen, bornes d'IC finies et ordonnées,
-#     validation stricte des compteurs bootstrap.
+#     ci_available et valide strictement booléens, bornes d'IC finies et
+#     ordonnées, validation stricte des compteurs bootstrap et cohérence
+#     de bootstrap_valid_rate.
 # (G) Verdict calculé en amont et inclus dans le rapport écrit sur disque,
-#     et distinction explicite entre volumétrie théorique prévue et
-#     mesures exécutées.
+#     distinction explicite entre volumétrie théorique prévue et mesures
+#     exécutées, et filtrage statut OK sur les IC dans _compute_metric_block().
 # ==============================================================================
 
 from __future__ import annotations
@@ -399,11 +401,14 @@ def validate_v13_result_schema(
       - `effect_value` : booléens toujours refusés ; valeur finie exigée
         lorsque `estimand_defined is True` ; non-finie / None tolérée
         uniquement lorsque `estimand_defined is False` ;
-      - `ci_available` strictement booléen (tolérance 0/1) ;
+      - `ci_available` strictement booléen ;
       - si `ci_available` : bornes finies, ordonnées et `effect_value` fini ;
       - validation stricte des compteurs bootstrap `n_bootstrap_requested` et
         `n_bootstrap_valid` : non booléens, scalaires numériques réels, finis,
-        entiers positifs ou nuls, et `n_bootstrap_valid <= n_bootstrap_requested`.
+        entiers positifs ou nuls, et `n_bootstrap_valid <= n_bootstrap_requested` ;
+      - `bootstrap_valid_rate` numérique, fini dans [0, 1] et cohérent avec
+        `n_bootstrap_valid / n_bootstrap_requested` (ou 0.0 si demandé == 0) ;
+      - `valide` strictement booléen.
 
     Toute violation lève V13ContractViolation, distincte d'une erreur runtime.
     """
@@ -455,17 +460,14 @@ def validate_v13_result_schema(
             f"{effect_value!r}."
         )
 
-    # 3. ci_available strictement booléen (tolérance 0/1 pour sérialisation)
+    # 3. ci_available strictement booléen (contrat V13.1)
     raw_ci_avail = result.get("ci_available")
-    if isinstance(raw_ci_avail, (bool, np.bool_)):
-        ci_available = bool(raw_ci_avail)
-    elif raw_ci_avail in (0, 1):
-        ci_available = bool(raw_ci_avail)
-    else:
+    if not isinstance(raw_ci_avail, (bool, np.bool_)):
         raise V13ContractViolation(
-            f"[SCHEMA_ERROR] ci_available doit être booléen : reçu "
+            f"[SCHEMA_ERROR] ci_available doit être strictement booléen : reçu "
             f"{raw_ci_avail!r} ({type(raw_ci_avail).__name__})."
         )
+    ci_available = bool(raw_ci_avail)
 
     # 4. Cohérence des bornes lorsque le CI est déclaré disponible
     if ci_available:
@@ -554,6 +556,38 @@ def validate_v13_result_schema(
         raise V13ContractViolation(
             "[SCHEMA_ERROR] n_bootstrap_valid "
             f"({n_val!r}) > n_bootstrap_requested ({n_req!r})."
+        )
+
+    # 6. Cohérence de bootstrap_valid_rate et type de valide
+    raw_rate = result.get("bootstrap_valid_rate")
+    if isinstance(raw_rate, (bool, np.bool_)) or not isinstance(raw_rate, numeric_types):
+        raise V13ContractViolation(
+            "[SCHEMA_ERROR] bootstrap_valid_rate doit être numérique : "
+            f"{raw_rate!r} ({type(raw_rate).__name__})."
+        )
+    rate_val = float(raw_rate)
+    if not math.isfinite(rate_val) or not (0.0 <= rate_val <= 1.0):
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] bootstrap_valid_rate hors bornes [0, 1] : {rate_val!r}."
+        )
+    if n_req > 0.0:
+        expected_rate = n_val / n_req
+        if abs(rate_val - expected_rate) > 1e-9:
+            raise V13ContractViolation(
+                f"[SCHEMA_ERROR] bootstrap_valid_rate ({rate_val!r}) incohérent avec "
+                f"n_bootstrap_valid / n_bootstrap_requested ({expected_rate!r})."
+            )
+    elif rate_val != 0.0:
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] bootstrap_valid_rate ({rate_val!r}) doit valoir 0.0 "
+            "lorsque n_bootstrap_requested == 0."
+        )
+
+    raw_valid_flag = result.get("valide")
+    if not isinstance(raw_valid_flag, (bool, np.bool_)):
+        raise V13ContractViolation(
+            f"[SCHEMA_ERROR] valide doit être strictement booléen : reçu "
+            f"{raw_valid_flag!r} ({type(raw_valid_flag).__name__})."
         )
 
 
@@ -1648,7 +1682,8 @@ def _compute_metric_block(details_df: pd.DataFrame, metric: str) -> Dict[str, An
     n_errors = int(subset["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum())
     n_contract = int(subset["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum())
 
-    mask_ci = subset["ci_available"].fillna(False).astype(bool)
+    mask_ok = subset["status"].eq(SimulationStatus.OK.value)
+    mask_ci = mask_ok & subset["ci_available"].fillna(False).astype(bool)
     n_ci = int(mask_ci.sum())
 
     series_cov_uncond = subset.loc[subset["estimand_defined"], "coverage"]
@@ -1663,7 +1698,7 @@ def _compute_metric_block(details_df: pd.DataFrame, metric: str) -> Dict[str, An
         if mask_cond.sum() > 0 else float("nan")
     )
 
-    mask_ok_defined = subset["estimand_defined"] & subset["status"].eq(SimulationStatus.OK.value)
+    mask_ok_defined = subset["estimand_defined"] & mask_ok
     series_pt_err = subset.loc[mask_ok_defined, "point_error"].dropna()
     series_sq_err = subset.loc[mask_ok_defined, "squared_error"].dropna()
     series_ci_width = subset.loc[mask_ci, "ci_width"].dropna()
@@ -2077,6 +2112,7 @@ def compute_audit_verdict(
           * au moins une violation de contrat en stabilité ;
           * aucune cellule MC au statut OK.
       - Exit 0 (AVERTISSEMENTS) :
+          * audit de stabilité activé mais aucun résultat produit (tableau vide) ;
           * erreurs d'exécution MC > 0 ;
           * erreurs d'exécution stabilité > 0 ;
           * aucun intervalle de confiance disponible parmi les OK MC ;
@@ -2103,21 +2139,26 @@ def compute_audit_verdict(
     n_stab_errors = 0
     n_stab_contract = 0
     n_stab_ci = 0
-    if stability_details_df is not None and len(stability_details_df) > 0:
-        n_stab_total = int(len(stability_details_df))
-        n_stab_ok = int(stability_details_df["status"].eq(SimulationStatus.OK.value).sum())
-        n_stab_insufficient = int(
-            stability_details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum()
-        )
-        n_stab_errors = int(
-            stability_details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum()
-        )
-        n_stab_contract = int(
-            stability_details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum()
-        )
-        mask_ok_s = stability_details_df["status"].eq(SimulationStatus.OK.value)
-        mask_ci_s = stability_details_df["ci_available"].fillna(False).astype(bool)
-        n_stab_ci = int((mask_ok_s & mask_ci_s).sum())
+    stability_was_empty = False
+
+    if stability_details_df is not None:
+        if len(stability_details_df) == 0:
+            stability_was_empty = True
+        else:
+            n_stab_total = int(len(stability_details_df))
+            n_stab_ok = int(stability_details_df["status"].eq(SimulationStatus.OK.value).sum())
+            n_stab_insufficient = int(
+                stability_details_df["status"].eq(SimulationStatus.INSUFFICIENT_DATA.value).sum()
+            )
+            n_stab_errors = int(
+                stability_details_df["status"].eq(SimulationStatus.EXECUTION_ERROR.value).sum()
+            )
+            n_stab_contract = int(
+                stability_details_df["status"].eq(SimulationStatus.INVALID_CONTRACT.value).sum()
+            )
+            mask_ok_s = stability_details_df["status"].eq(SimulationStatus.OK.value)
+            mask_ci_s = stability_details_df["ci_available"].fillna(False).astype(bool)
+            n_stab_ci = int((mask_ok_s & mask_ci_s).sum())
 
     if n_contract > 0:
         return (
@@ -2149,6 +2190,8 @@ def compute_audit_verdict(
         )
 
     warnings: List[str] = []
+    if stability_was_empty:
+        warnings.append("audit de stabilité activé mais aucun résultat produit (tableau vide)")
     if n_errors > 0:
         warnings.append(f"{format_iso_ca_int(n_errors)} erreur(s) d'exécution Monte Carlo")
     if n_stab_errors > 0:
@@ -2171,6 +2214,8 @@ def compute_audit_verdict(
             f"(dont {format_iso_ca_int(n_stab_ci)} avec IC)"
         )
         base_parts.append(f"{format_iso_ca_int(n_stab_insufficient)} insuffisance(s) stabilité")
+    elif stability_was_empty:
+        base_parts.append("0 résultat stabilité (tableau vide)")
 
     if warnings:
         return (
@@ -2256,7 +2301,6 @@ def main() -> int:
                 n_bootstrap_seeds=args.stability_bootstrap_seeds,
             )
 
-        # (Correction G) Verdict calculé avant génération et écriture du rapport
         exit_code, verdict_message = compute_audit_verdict(
             details_df, stability_details_df,
         )
